@@ -93,6 +93,8 @@ A WebCrypto module (browser or Node ≥22, ESM only) for end-to-end encrypted co
 
 Key derivation is PBKDF2-SHA-256 with 600,000 iterations. The password-derived master key is non-extractable.
 
+`deriveKdfSplit(password, salt, params?)` is the alternative that keeps the password-derived key off the server: Argon2id (default 64 MiB, 3 passes, 1 lane) followed by two HKDF-SHA-256 outputs. `authKey` (32 bytes) is what a server may receive as the login proof; `vaultMK` (non-extractable AES-256-GCM) wraps the vault key and never leaves the device. Parameters taken from a server must pass `assertKdfParams` (`KDF_PARAM_BOUNDS`). It needs `hash-wasm`, which loads on first use; a strict CSP needs `wasm-unsafe-eval`.
+
 ```ts
 import { provisionVault, unlockVault, encryptContent, decryptContent } from "@dekimuhq/crypto/vault";
 ```

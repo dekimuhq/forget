@@ -52,5 +52,8 @@
   "homepage": "https://github.com/dekimuhq/forget/tree/main/packages/crypto#readme",
   "bugs": {
     "url": "https://github.com/dekimuhq/forget/issues"
+  },
+  "dependencies": {
+    "hash-wasm": "4.12.0"
   }
 }

@@ -18,6 +18,20 @@
 // Key derivation
 export { generateSalt, deriveKey, generateVaultKey } from "./derive.js";
 
+// Password split (Argon2id + HKDF): authKey for id, vaultMK for the device
+export {
+  deriveKdfSplit,
+  assertKdfParams,
+  kdfAuthKeyToString,
+  KdfParamsError,
+  KDF_VERSION_V2,
+  KDF_PARAMS_V2,
+  KDF_PARAM_BOUNDS,
+  KDF_AUTH_INFO,
+  KDF_VAULT_INFO,
+} from "./kdf.js";
+export type { KdfParams, KdfSplit } from "./kdf.js";
+
 // Keypair management
 export {
   generateKeypair,
