@@ -28,7 +28,13 @@ export const KDF_PARAMS_V2: Readonly<KdfParams> = Object.freeze({
 /**
  * Bounds applied to any parameters that arrive from a server. A hostile server
  * could otherwise answer `prelogin` with a trivial cost and read the password
- * off the `authKey` it receives, or with an absurd one to freeze the tab.
+ * off the `authKey` it receives, or with an absurd one to slow or crash the tab.
+ *
+ * The floor equals the default, so these bounds stop a server asking for LESS
+ * than the default; they do not stop it downgrading an account that was created
+ * with MORE. The caller must pin the parameters it stored for the account and
+ * refuse anything below them. Argon2 runs synchronously on the calling thread
+ * (run it in a Worker) and the ceiling (256 MiB, t = 10) can exhaust a phone.
  */
 export const KDF_PARAM_BOUNDS = Object.freeze({
   mMin: 65_536,
@@ -50,16 +56,38 @@ export class KdfParamsError extends Error {
   }
 }
 
-/** Throws KdfParamsError unless the parameters are inside KDF_PARAM_BOUNDS. */
-export function assertKdfParams(params: KdfParams, salt: Uint8Array): void {
+/**
+ * Validates untrusted parameters and salt, and returns private copies.
+ * Throws KdfParamsError unless they are inside KDF_PARAM_BOUNDS. Use the
+ * returned values, never the inputs: a getter, Proxy or shared buffer could
+ * answer differently after the check.
+ */
+export function assertKdfParams(
+  params: unknown,
+  salt: unknown,
+): { params: KdfParams; salt: Uint8Array } {
   const b = KDF_PARAM_BOUNDS;
-  const int = (n: unknown): n is number => typeof n === "number" && Number.isInteger(n);
-  if (!int(params?.m) || params.m < b.mMin || params.m > b.mMax) throw new KdfParamsError("m");
-  if (!int(params?.t) || params.t < b.tMin || params.t > b.tMax) throw new KdfParamsError("t");
-  if (!int(params?.p) || params.p < b.pMin || params.p > b.pMax) throw new KdfParamsError("p");
-  if (!(salt instanceof Uint8Array) || salt.length < b.saltMin || salt.length > b.saltMax) {
+  const src = (params ?? {}) as Record<string, unknown>;
+  const m = src.m;
+  const t = src.t;
+  const p = src.p;
+  const int = (n: unknown, lo: number, hi: number): n is number =>
+    typeof n === "number" && Number.isInteger(n) && n >= lo && n <= hi;
+  if (!int(m, b.mMin, b.mMax)) throw new KdfParamsError("m");
+  if (!int(t, b.tMin, b.tMax)) throw new KdfParamsError("t");
+  if (!int(p, b.pMin, b.pMax)) throw new KdfParamsError("p");
+  // ArrayBuffer.isView and byteLength, not instanceof and length: the former
+  // work across realms and cannot be spoofed with an own `length` property.
+  if (
+    !ArrayBuffer.isView(salt) ||
+    salt.byteLength < b.saltMin ||
+    salt.byteLength > b.saltMax
+  ) {
     throw new KdfParamsError("salt");
   }
+  const copy = new Uint8Array(salt.byteLength);
+  copy.set(new Uint8Array(salt.buffer, salt.byteOffset, salt.byteLength));
+  return { params: { m, t, p }, salt: copy };
 }
 
 export interface KdfSplit {
@@ -82,28 +110,37 @@ export interface KdfSplit {
  *
  * The password is hashed as its UTF-8 bytes with no normalisation, the same as
  * the PBKDF2 path, so a user typing the same string gets the same key. Params
- * and salt are validated against KDF_PARAM_BOUNDS before any work is done.
+ * and salt are validated against KDF_PARAM_BOUNDS, and copied, before any work
+ * is done. An empty password is rejected.
+ *
+ * Memory: the intermediate K is zeroed, but the password string, the Argon2
+ * working memory inside the WASM instance and the HKDF input key object cannot
+ * be wiped from JavaScript and live until garbage collection.
  */
 export async function deriveKdfSplit(
   password: string,
   salt: Uint8Array,
   params: KdfParams = KDF_PARAMS_V2,
 ): Promise<KdfSplit> {
-  assertKdfParams(params, salt);
+  if (typeof password !== "string" || password.length === 0) {
+    throw new KdfParamsError("password");
+  }
+  const checked = assertKdfParams(params, salt);
   // Loaded on first use: the WASM stays out of every bundle that never logs in.
   const { argon2id } = await import("hash-wasm");
   const k = (await argon2id({
     password,
-    salt,
-    parallelism: params.p,
-    iterations: params.t,
-    memorySize: params.m,
+    salt: checked.salt,
+    parallelism: checked.params.p,
+    iterations: checked.params.t,
+    memorySize: checked.params.m,
     hashLength: DK_LEN,
     outputType: "binary",
   })) as Uint8Array;
 
+  const kCopy = toBuffer(k);
   try {
-    const ikm = await crypto.subtle.importKey("raw", toBuffer(k), "HKDF", false, [
+    const ikm = await crypto.subtle.importKey("raw", kCopy, "HKDF", false, [
       "deriveBits",
       "deriveKey",
     ]);
@@ -124,6 +161,7 @@ export async function deriveKdfSplit(
     return { authKey: new Uint8Array(authBits), vaultMK };
   } finally {
     k.fill(0);
+    new Uint8Array(kCopy).fill(0);
   }
 }
 

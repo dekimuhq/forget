@@ -54,79 +54,142 @@ describe.skipIf(!hasNodeArgon2)("Argon2id primitive (hash-wasm vs node:crypto)",
   });
 });
 
+async function aesKeyFromBytes(raw: Uint8Array): Promise<CryptoKey> {
+  return crypto.subtle.importKey("raw", raw, { name: "AES-GCM", length: 256 }, false, [
+    "wrapKey",
+    "unwrapKey",
+  ]);
+}
+
 describe("deriveKdfSplit", () => {
-  it("is deterministic and the two outputs are independent", async () => {
+  it("is deterministic: two derivations give the same authKey and an interchangeable vaultMK", async () => {
     const a = await deriveKdfSplit("correct horse battery staple", SALT);
     const b = await deriveKdfSplit("correct horse battery staple", SALT);
     expect(hex(a.authKey)).toBe(hex(b.authKey));
     expect(a.authKey).toHaveLength(32);
-    // vaultMK is non-extractable: its bytes are unreachable, only its use is.
     expect(a.vaultMK.extractable).toBe(false);
-    expect(a.vaultMK.usages.sort()).toEqual(["unwrapKey", "wrapKey"]);
+    expect([...a.vaultMK.usages].sort()).toEqual(["unwrapKey", "wrapKey"]);
+    // A wrap made under one derivation opens under the other: this is what
+    // "the user can unlock tomorrow" means.
+    const vaultKey = await generateVaultKey();
+    const wrapped = await encryptVaultKey(vaultKey, a.vaultMK);
+    await expect(decryptVaultKey(wrapped, b.vaultMK)).resolves.toBeDefined();
   });
 
-  it("changes with the password and with the salt", async () => {
+  it("changes with the password and with the salt, for both outputs", async () => {
     const base = await deriveKdfSplit("pw-one", SALT);
     const otherPw = await deriveKdfSplit("pw-two", SALT);
     const otherSalt = await deriveKdfSplit("pw-one", SALT.map((x) => x ^ 0xff));
     expect(hex(otherPw.authKey)).not.toBe(hex(base.authKey));
     expect(hex(otherSalt.authKey)).not.toBe(hex(base.authKey));
+    const wrapped = await encryptVaultKey(await generateVaultKey(), base.vaultMK);
+    await expect(decryptVaultKey(wrapped, otherPw.vaultMK)).rejects.toThrow();
+    await expect(decryptVaultKey(wrapped, otherSalt.vaultMK)).rejects.toThrow();
   });
 
-  it.skipIf(!hasNodeArgon2)("matches an independent Argon2id + HKDF implementation (node:crypto)", async () => {
-    const pw = "pässwörd ✓";
-    const got = await deriveKdfSplit(pw, SALT);
-    const k = argon2Sync("argon2id", {
-      message: Buffer.from(pw, "utf8"),
-      nonce: Buffer.from(SALT),
-      parallelism: KDF_PARAMS_V2.p,
-      tagLength: 32,
-      memory: KDF_PARAMS_V2.m,
-      passes: KDF_PARAMS_V2.t,
-    });
-    const auth = Buffer.from(hkdfSync("sha256", k, Buffer.alloc(0), "dekimu/auth/v2", 32));
-    expect(hex(got.authKey)).toBe(auth.toString("hex"));
-    expect(kdfAuthKeyToString(got.authKey)).toMatch(/^[A-Za-z0-9_-]{43}$/);
-  });
+  it.skipIf(!hasNodeArgon2)(
+    "matches an independent Argon2id + HKDF implementation (node:crypto) for BOTH outputs",
+    async () => {
+      const pw = "pässwörd ✓";
+      const got = await deriveKdfSplit(pw, SALT);
+      const k = argon2Sync("argon2id", {
+        message: Buffer.from(pw, "utf8"),
+        nonce: Buffer.from(SALT),
+        parallelism: KDF_PARAMS_V2.p,
+        tagLength: 32,
+        memory: KDF_PARAMS_V2.m,
+        passes: KDF_PARAMS_V2.t,
+      });
+      const auth = Buffer.from(hkdfSync("sha256", k, Buffer.alloc(0), "dekimu/auth/v2", 32));
+      const vault = Buffer.from(hkdfSync("sha256", k, Buffer.alloc(0), "dekimu/vault/v2", 32));
+      expect(hex(got.authKey)).toBe(auth.toString("hex"));
+      expect(kdfAuthKeyToString(got.authKey)).toMatch(/^[A-Za-z0-9_-]{43}$/);
+      // vaultMK is non-extractable, so prove equality by use: wrap with ours,
+      // unwrap with a key built from the independently derived bytes.
+      const wrapped = await encryptVaultKey(await generateVaultKey(), got.vaultMK);
+      await expect(
+        decryptVaultKey(wrapped, await aesKeyFromBytes(vault)),
+      ).resolves.toBeDefined();
+      expect(vault.toString("hex")).not.toBe(auth.toString("hex"));
+    },
+  );
 
-  it("vaultMK wraps the vault key; the authKey cannot unwrap it", async () => {
+  it("the authKey cannot unwrap the vault key", async () => {
     const { authKey, vaultMK } = await deriveKdfSplit("pw", SALT);
-    const vaultKey = await generateVaultKey();
-    const wrapped = await encryptVaultKey(vaultKey, vaultMK);
+    const wrapped = await encryptVaultKey(await generateVaultKey(), vaultMK);
     await expect(decryptVaultKey(wrapped, vaultMK)).resolves.toBeDefined();
+    await expect(decryptVaultKey(wrapped, await aesKeyFromBytes(authKey))).rejects.toThrow();
+  });
 
-    // What id holds is authKey. Using it as the AES key must not open the wrap.
-    const attacker = await crypto.subtle.importKey(
-      "raw",
-      authKey,
-      { name: "AES-GCM", length: 256 },
-      false,
-      ["wrapKey", "unwrapKey"],
+  it("rejects an empty or non-string password", async () => {
+    await expect(deriveKdfSplit("", SALT)).rejects.toBeInstanceOf(KdfParamsError);
+    await expect(deriveKdfSplit(new Uint8Array(4) as unknown as string, SALT)).rejects.toBeInstanceOf(
+      KdfParamsError,
     );
-    await expect(decryptVaultKey(wrapped, attacker)).rejects.toThrow();
   });
 });
 
 describe("parameter bounds (hostile prelogin)", () => {
   const b = KDF_PARAM_BOUNDS;
-  it("accepts the defaults and the edges", () => {
+  const ok = { m: b.mMin, t: b.tMin, p: b.pMin };
+  const bad = (over: object) => ({ ...ok, ...over });
+
+  it("accepts the defaults and every edge", () => {
     expect(() => assertKdfParams(KDF_PARAMS_V2, SALT)).not.toThrow();
     expect(() => assertKdfParams({ m: b.mMax, t: b.tMax, p: b.pMax }, SALT)).not.toThrow();
+    for (const n of [b.saltMin, 32, b.saltMax]) {
+      expect(() => assertKdfParams(ok, new Uint8Array(n))).not.toThrow();
+    }
   });
+
   it.each([
-    ["weak memory", { m: 8, t: 3, p: 1 }],
-    ["weak passes", { m: 65_536, t: 1, p: 1 }],
-    ["huge memory", { m: 4_194_304, t: 3, p: 1 }],
-    ["huge passes", { m: 65_536, t: 1000, p: 1 }],
-    ["zero lanes", { m: 65_536, t: 3, p: 0 }],
-    ["fractional", { m: 65_536.5, t: 3, p: 1 }],
-    ["NaN", { m: NaN, t: 3, p: 1 }],
-    ["string", { m: "65536" as unknown as number, t: 3, p: 1 }],
+    ["m below floor", bad({ m: b.mMin - 1 })],
+    ["m above ceiling", bad({ m: b.mMax + 1 })],
+    ["t below floor", bad({ t: b.tMin - 1 })],
+    ["t above ceiling", bad({ t: b.tMax + 1 })],
+    ["p zero", bad({ p: 0 })],
+    ["p above ceiling", bad({ p: b.pMax + 1 })],
+    ["m fractional", bad({ m: 65_536.5 })],
+    ["t fractional", bad({ t: 3.5 })],
+    ["p fractional", bad({ p: 1.5 })],
+    ["m NaN", bad({ m: NaN })],
+    ["t NaN", bad({ t: NaN })],
+    ["p Infinity", bad({ p: Infinity })],
+    ["m string", bad({ m: "65536" })],
+    ["t string", bad({ t: "3" })],
+    ["p string", bad({ p: "1" })],
+    ["null params", null],
+    ["missing fields", {}],
   ])("rejects %s", async (_n, params) => {
-    await expect(deriveKdfSplit("pw", SALT, params)).rejects.toBeInstanceOf(KdfParamsError);
+    expect(() => assertKdfParams(params, SALT)).toThrow(KdfParamsError);
+    await expect(deriveKdfSplit("pw", SALT, params as never)).rejects.toBeInstanceOf(KdfParamsError);
   });
-  it("rejects short and long salts", () => {
-    expect(() => assertKdfParams(KDF_PARAMS_V2, new Uint8Array(8))).toThrow(KdfParamsError);
-    expect(() => assertKdfParams(KDF_PARAMS_V2, new Uint8Array(65))).toThrow(KdfParamsError);
+
+  it("rejects salts outside 16..64 bytes and non-binary salts, through deriveKdfSplit", async () => {
+    for (const bad of [new Uint8Array(15), new Uint8Array(65), "x".repeat(32), null, [1, 2, 3]]) {
+      await expect(deriveKdfSplit("pw", bad as never)).rejects.toBeInstanceOf(KdfParamsError);
+    }
+  });
+
+  it("a salt with a spoofed own `length` is judged by its real byteLength", () => {
+    const spoof = new Uint8Array(8);
+    Object.defineProperty(spoof, "length", { value: 16 });
+    expect(() => assertKdfParams(ok, spoof)).toThrow(KdfParamsError);
+  });
+
+  it("returns private copies: a getter or later mutation cannot change what is used", () => {
+    let reads = 0;
+    const sneaky = {
+      get m() {
+        return reads++ === 0 ? b.mMin : 8;
+      },
+      t: b.tMin,
+      p: b.pMin,
+    };
+    const salt = new Uint8Array(32).fill(7);
+    const out = assertKdfParams(sneaky, salt);
+    expect(out.params.m).toBe(b.mMin);
+    salt.fill(9);
+    expect(out.salt[0]).toBe(7);
   });
 });
