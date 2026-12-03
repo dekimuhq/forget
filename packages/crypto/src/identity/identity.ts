@@ -9,7 +9,11 @@ const utf8 = (s: string): Uint8Array => new TextEncoder().encode(s);
 export const ID_INFO = "dekimu/id/v1";
 /** Statement format tag. */
 export const ID_STMT_VERSION = "idstmt1" as const;
-/** Most statements an identity chain may hold. */
+/**
+ * Most statements an identity chain may hold. At the cap no statement can be
+ * appended (a new home or encryption kid); only a vault re-key, which starts a
+ * new chain for the new identity, moves past it.
+ */
 export const ID_CHAIN_MAX = 16;
 
 /**
@@ -65,7 +69,8 @@ export type IdentityErrorCode =
   | "bad_succession"
   | "homes_shrank"
   | "enc_kid_mismatch"
-  | "identity_rollback";
+  | "identity_rollback"
+  | "identity_fork";
 
 /**
  * An identity chain failed a check. Soft by design: callers keep the vault
@@ -166,7 +171,9 @@ function parseStatement(raw: unknown): IdStatement {
       fail("malformed", "succession");
     }
   }
-  if (typeof s.at !== "string" || s.at === "" || s.at.length > 64) fail("malformed", "at");
+  if (typeof s.at !== "string" || s.at === "" || s.at.length > 64 || !isWellFormed(s.at)) {
+    fail("malformed", "at");
+  }
   if (typeof s.sig !== "string" || !B64U_64.test(s.sig)) fail("malformed", "sig");
   return s as unknown as IdStatement;
 }
@@ -179,8 +186,9 @@ function parseStatement(raw: unknown): IdStatement {
  * the stored chain cannot get a new identity minted.
  *
  * The vault key must be extractable (decryptVaultKey and recovery import it
- * so). The seed is in JS memory only until the provider has imported it; with
- * the noble provider it stays there for the life of the key.
+ * so). Its raw bytes and the seed pass through JS memory during derivation and
+ * are zeroed afterwards (the engine may keep internal copies). With the noble
+ * provider the seed stays in JS memory for the life of the key.
  */
 export async function deriveIdentityKey(
   vaultKey: CryptoKey,
@@ -191,7 +199,7 @@ export async function deriveIdentityKey(
   const raw = new Uint8Array(await crypto.subtle.exportKey("raw", vaultKey));
   let seed: Uint8Array | undefined;
   try {
-    const base = await crypto.subtle.importKey("raw", toBuffer(raw), "HKDF", false, [
+    const base = await crypto.subtle.importKey("raw", raw, "HKDF", false, [
       "deriveBits",
     ]);
     seed = new Uint8Array(
@@ -256,7 +264,10 @@ export async function signSuccession(
 }
 
 export interface CreateIdStatementInput {
-  /** The chain's current last statement, or null for stmt0. */
+  /**
+   * The chain's head as returned by verifyIdentity (it is not re-verified
+   * here), or null for stmt0.
+   */
   prev: IdStatement | null;
   /** kid of the user's RSA encryption key (computeKidForKey). */
   encKid: string;
@@ -319,7 +330,15 @@ export interface VerifyIdentityOptions {
   encKid: string;
   provider: Ed25519Provider;
   /** This user's own pin, from the device or the sealed pins, if any. */
-  pinned?: { idFp: string; stmtSeq: number } | null;
+  pinned?: IdentityPin | null;
+}
+
+/** A device's pin of its own chain: the identity and the head it last verified. */
+export interface IdentityPin {
+  idFp: string;
+  stmtSeq: number;
+  /** idStatementHash of the statement at `stmtSeq`. */
+  headHash: string;
 }
 
 export type IdentityVerification =
@@ -329,8 +348,10 @@ export type IdentityVerification =
       state: "verified";
       head: IdStatement;
       idFp: string;
-      /** seq of the last statement: pin it. */
+      /** seq of the last statement: pin it with `headHash`. */
       stmtSeq: number;
+      /** idStatementHash(head). */
+      headHash: string;
       homes: string[];
       /** The identity this one succeeded at a re-key, when stmt0 links one. */
       succeededFrom: { idPub: string; idFp: string } | null;
@@ -344,7 +365,10 @@ export type IdentityVerification =
  * unlocked key's kid.
  *
  * `pinned` with the same idFp: a chain shorter than the pinned stmtSeq, or no
- * chain at all, is `identity_rollback`. A pin for a different idFp (a re-key,
+ * chain at all, is `identity_rollback`; a statement at the pinned seq whose
+ * hash is not the pinned `headHash` (another version of that statement, as two
+ * devices appending at once can produce) is `identity_fork`. A pin for a
+ * different idFp (a re-key,
  * or a rollback to an older vault key) is the caller's call: compare it with
  * `succeededFrom`.
  *
@@ -355,6 +379,17 @@ export async function verifyIdentity(
   opts: VerifyIdentityOptions,
 ): Promise<IdentityVerification> {
   const { identity, encKid, provider, pinned } = opts;
+  if (
+    pinned != null &&
+    (typeof pinned.idFp !== "string" ||
+      !B64U_32.test(pinned.idFp) ||
+      !Number.isSafeInteger(pinned.stmtSeq) ||
+      pinned.stmtSeq < 0 ||
+      typeof pinned.headHash !== "string" ||
+      !B64U_32.test(pinned.headHash))
+  ) {
+    fail("malformed", "pinned");
+  }
   const samePin = pinned != null && pinned.idFp === identity.idFp;
   if (chain === undefined || chain === null || (Array.isArray(chain) && chain.length === 0)) {
     if (samePin) fail("identity_rollback", "chain missing");
@@ -396,14 +431,20 @@ export async function verifyIdentity(
 
   const head = stmts[stmts.length - 1]!;
   if (head.encKid !== encKid) fail("enc_kid_mismatch");
-  if (samePin && head.seq < pinned!.stmtSeq) {
-    fail("identity_rollback", `head ${head.seq} < pinned ${pinned!.stmtSeq}`);
+  if (samePin) {
+    if (head.seq < pinned!.stmtSeq) {
+      fail("identity_rollback", `head ${head.seq} < pinned ${pinned!.stmtSeq}`);
+    }
+    if ((await idStatementHash(stmts[pinned!.stmtSeq]!)) !== pinned!.headHash) {
+      fail("identity_fork", `seq ${pinned!.stmtSeq}`);
+    }
   }
   return {
     state: "verified",
     head,
     idFp: identity.idFp,
     stmtSeq: head.seq,
+    headHash: await idStatementHash(head),
     homes: [...head.homes],
     succeededFrom,
   };

@@ -296,7 +296,7 @@ describe("identity chain", () => {
 
   it("own pin: shorter chain or missing chain → identity_rollback; equal or longer passes", async () => {
     const chain = await chain3();
-    const pinned = { idFp: me.idFp, stmtSeq: 2 };
+    const pinned = { idFp: me.idFp, stmtSeq: 2, headHash: await idStatementHash(chain[2]!) };
     await expectCode(
       verifyIdentity(chain.slice(0, 2), { identity: me, encKid: KID_A, provider: p, pinned }),
       "identity_rollback",
@@ -309,9 +309,53 @@ describe("identity chain", () => {
     expect(r.state).toBe("verified");
   });
 
+  it("own pin: another version of the pinned statement → identity_fork; extensions of the pinned head pass", async () => {
+    const [s0, s1] = await chain3();
+    // Two devices append at the same head: A adds home1, B adds home2.
+    const a1 = s1!;
+    const b1 = await createIdStatement(me, { prev: s0!, encKid: KID_A, homes: [home2] });
+    const r = await verifyIdentity([s0, a1], { identity: me, encKid: KID_A, provider: p });
+    if (r.state !== "verified") throw new Error("expected verified");
+    expect(r.headHash).toBe(await idStatementHash(a1));
+    const pinned = { idFp: me.idFp, stmtSeq: r.stmtSeq, headHash: r.headHash };
+    // The server serves B's version: same seq, valid chain, different statement.
+    await expectCode(
+      verifyIdentity([s0, b1], { identity: me, encKid: KID_A, provider: p, pinned }),
+      "identity_fork",
+    );
+    const b2 = await createIdStatement(me, { prev: b1, encKid: KID_A, homes: [home2, home1] });
+    await expectCode(
+      verifyIdentity([s0, b1, b2], { identity: me, encKid: KID_A, provider: p, pinned }),
+      "identity_fork",
+    );
+    // An append on top of the pinned head passes.
+    const a2 = await createIdStatement(me, { prev: a1, encKid: KID_A, homes: [home1, home2] });
+    const ok = await verifyIdentity([s0, a1, a2], { identity: me, encKid: KID_A, provider: p, pinned });
+    expect(ok.state).toBe("verified");
+  });
+
+  it("a malformed pin is refused, never silently ignored", async () => {
+    const chain = await chain3();
+    const good = { idFp: me.idFp, stmtSeq: 0, headHash: await idStatementHash(chain[0]!) };
+    for (const bad of [
+      { ...good, stmtSeq: Number.NaN },
+      { ...good, stmtSeq: -1 },
+      { ...good, headHash: "x" },
+      { idFp: me.idFp, stmtSeq: 0 },
+    ]) {
+      await expectCode(
+        verifyIdentity(chain, {
+          identity: me, encKid: KID_A, provider: p,
+          pinned: bad as unknown as { idFp: string; stmtSeq: number; headHash: string },
+        }),
+        "malformed",
+      );
+    }
+  });
+
   it("a pin for another identity is left to the caller (no throw)", async () => {
     const chain = await chain3();
-    const pinned = { idFp: other.idFp, stmtSeq: 9 };
+    const pinned = { idFp: other.idFp, stmtSeq: 9, headHash: chain[0]!.sig.slice(0, 43) };
     const r = await verifyIdentity(chain.slice(0, 1), { identity: me, encKid: KID_A, provider: p, pinned });
     expect(r.state).toBe("verified");
     expect(await verifyIdentity(null, { identity: me, encKid: KID_A, provider: p, pinned })).toEqual({
@@ -371,6 +415,11 @@ describe("identity chain", () => {
     );
     await expectCode(
       verifyIdentity({ 0: s0 }, { identity: me, encKid: KID_A, provider: p }),
+      "malformed",
+    );
+    // A lone surrogate in a stored field is IdentityKeyError, not a JCS throw.
+    await expectCode(
+      verifyIdentity([{ ...s0, at: "\ud800" }], { identity: me, encKid: KID_A, provider: p }),
       "malformed",
     );
     await expectCode(

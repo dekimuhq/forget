@@ -57,7 +57,7 @@ export const webCryptoEd25519: Ed25519Provider = {
       // Extractable only to read the public half (JWK x), then dropped.
       const tmp = await crypto.subtle.importKey(
         "pkcs8",
-        toBuffer(pkcs8),
+        pkcs8,
         ED25519,
         true,
         ["sign"],
@@ -66,7 +66,7 @@ export const webCryptoEd25519: Ed25519Provider = {
       if (!x) throw new Error("Ed25519 key has no public part");
       const key = await crypto.subtle.importKey(
         "pkcs8",
-        toBuffer(pkcs8),
+        pkcs8,
         ED25519,
         false,
         ["sign"],

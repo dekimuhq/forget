@@ -90,6 +90,9 @@ function bigFromB64u(s: string | undefined): bigint {
  * (verified on Node 26). Arithmetic does: a nontrivial p·q = n is a
  * factorization of n, which a party holding only the public key cannot
  * produce, and `d` must then agree with dp and dq, which must invert e.
+ * Residual: `d` is fixed only mod lcm(p-1, q-1), so a holder of the real key
+ * could hand out another valid exponent and split a member onto other derived
+ * keys. That needs the factorization, i.e. the key itself.
  * Throws VaultKeyMismatchError.
  */
 function assertRsaPrivateConsistent(jwk: JsonWebKey): void {

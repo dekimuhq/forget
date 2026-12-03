@@ -36,6 +36,7 @@ export type {
   CreateIdStatementInput,
   VerifyIdentityOptions,
   IdentityVerification,
+  IdentityPin,
 } from "./identity.js";
 
 export { jcs } from "./jcs.js";
