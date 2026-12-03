@@ -11,7 +11,7 @@ export default defineConfig([
     splitting: false,
   },
   {
-    entry: { vault: "src/vault/index.ts" },
+    entry: { vault: "src/vault/index.ts", identity: "src/identity/index.ts" },
     format: ["esm"],
     dts: true,
     sourcemap: true,

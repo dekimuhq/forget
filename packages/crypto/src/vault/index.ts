@@ -58,13 +58,15 @@ export {
   encryptBlob,
   decryptBlob,
   deriveWorkspaceDataKey,
+  deriveWorkspaceMacKey,
   derivePersonalDataKey,
   blobAad,
   BlobContextError,
   WDK_INFO_PREFIX,
+  WMK_INFO_PREFIX,
   PDK_INFO,
 } from "./blob.js";
-export type { BlobKeys, DecryptedBlob } from "./blob.js";
+export type { BlobKeys, DecryptedBlob, WorkspaceMacKey } from "./blob.js";
 
 // Recovery
 export {
