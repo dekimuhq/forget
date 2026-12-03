@@ -99,6 +99,20 @@ Key derivation is PBKDF2-SHA-256 with 600,000 iterations. The password-derived m
 import { provisionVault, unlockVault, encryptContent, decryptContent } from "@dekimuhq/crypto/vault";
 ```
 
+`deriveWorkspaceDataKey` and `deriveWorkspaceMacKey(privateKeyOrPkcs8, wsId, kid)` (an HMAC-SHA-256 key only holders of the workspace private key can compute) both check that the private exponent belongs to the public key before deriving anything, and throw `VaultKeyMismatchError` otherwise.
+
+## `@dekimuhq/crypto/identity`
+
+Opt-in identity keys for signing, derived from the vault key instead of stored: `deriveIdentityKey(vaultKey, userId, provider)` is HKDF-SHA-256 (salt = user id, info `dekimu/id/v1`) into an Ed25519 seed. The same vault key always gives the same identity, so deleting a stored record cannot get a new one minted.
+
+- `createIdStatement(identity, { prev, encKid, homes, succession? })` / `verifyIdentity(chain, { identity, encKid, provider, pinned? })` — an append-only chain (at most 16) of statements signed by the identity: hash-linked, `homes` commitments (`homeCommitment(userId, wsId)`) that only grow, and the current encryption key id. Failures throw `IdentityKeyError` with a `code` (with a pin `{idFp, stmtSeq, headHash}`: `identity_rollback` when the chain is shorter, `identity_fork` when the pinned statement was replaced). They are meant to be handled softly: the vault stays unlocked.
+- `signSuccession(oldIdentity, newIdPub)` links a new identity to the previous one when the vault key changes.
+- Ed25519 is injected, so this package carries no curve dependency: `webCryptoEd25519` where `hasWebCryptoEd25519()` is true, otherwise `ed25519FromNoble(ed25519)` with `@noble/curves`. The noble adapter verifies strictly (RFC 8032, `zip215: false`), like WebCrypto, and keeps the seed in JS memory while the key is held.
+
+```ts
+import { deriveIdentityKey, verifyIdentity, webCryptoEd25519 } from "@dekimuhq/crypto/identity";
+```
+
 ## License
 
 [Apache-2.0](LICENSE).

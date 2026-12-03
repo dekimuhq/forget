@@ -16,6 +16,10 @@
     "./vault": {
       "types": "./dist/vault.d.ts",
       "import": "./dist/vault.js"
+    },
+    "./identity": {
+      "types": "./dist/identity.d.ts",
+      "import": "./dist/identity.js"
     }
   },
   "files": [
@@ -37,6 +41,7 @@
     "dev": "tsup --watch"
   },
   "devDependencies": {
+    "@noble/curves": "1.9.7",
     "tsup": "^8.3.0",
     "typescript": "^6.0.3",
     "vitest": "^4.1.11"

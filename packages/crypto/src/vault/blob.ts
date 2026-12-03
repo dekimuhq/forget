@@ -9,7 +9,11 @@ import type {
   ExpectedBlobContext,
 } from "./types.js";
 import { toBase64Url, fromBase64Url, toBuffer } from "./encoding.js";
-import { computeKidForKey, derivePublicKeyFromPrivate } from "./keypair.js";
+import {
+  computeKidForKey,
+  derivePublicKeyFromPrivate,
+  VaultKeyMismatchError,
+} from "./keypair.js";
 import { decryptContent } from "./content.js";
 
 const crypto = globalThis.crypto;
@@ -19,6 +23,7 @@ const PURPOSES: readonly BlobPurpose[] = ["field", "file", "backup", "share"];
 /** HKDF `info` labels. Changing either one changes every derived key. */
 export const WDK_INFO_PREFIX = "dekimu/wdk/v1|";
 export const PDK_INFO = "dekimu/pdk/v1";
+export const WMK_INFO_PREFIX = "dekimu/wmk/v1|";
 
 /** Thrown when a blob's header does not match what the reader asked for. */
 export class BlobContextError extends Error {
@@ -66,22 +71,70 @@ function requireId(name: string, value: string): void {
   }
 }
 
+function bigFromB64u(s: string | undefined): bigint {
+  if (!s) throw new VaultKeyMismatchError("RSA private key is missing a member");
+  const bytes = fromBase64Url(s);
+  let hex = "";
+  for (const b of bytes) hex += b.toString(16).padStart(2, "0");
+  return hex === "" ? 0n : BigInt("0x" + hex);
+}
+
 /**
- * Derive the data key for a workspace scope:
- * HKDF-SHA256(ikm = JWK `d` of the workspace private key, salt = wsId,
- * info = "dekimu/wdk/v1|" + kid).
+ * Check that the private exponent `d` belongs to the public key (n, e).
  *
- * `privateKey` is either an extractable RSA private key or the base64url PKCS8
- * a member holds right after unwrapping their grant. importPrivateKeyPkcs8
- * returns a non-extractable handle, so derive from the PKCS8 at that moment;
- * it is imported here only transiently. The kid is checked against the key so
- * a wrong pairing fails here rather than producing blobs nobody can open.
+ * The workspace keys below are HKDF of `d`, while the kid covers only (n, e).
+ * A PKCS8 with the real (n, e) and a chosen `d` would pass the kid check and
+ * yield a key its author knows. An RSA round trip does not catch
+ * this: WebCrypto decrypts with the CRT members (p, q, dp, dq, qi), so a key
+ * carrying the real CRT members and a foreign `d` imports and round-trips
+ * (verified on Node 26). Arithmetic does: a nontrivial p·q = n is a
+ * factorization of n, which a party holding only the public key cannot
+ * produce, and `d` must then agree with dp and dq, which must invert e.
+ * Residual: `d` is fixed only mod lcm(p-1, q-1), so a holder of the real key
+ * could hand out another valid exponent and split a member onto other derived
+ * keys. That needs the factorization, i.e. the key itself.
+ * Throws VaultKeyMismatchError.
  */
-export async function deriveWorkspaceDataKey(
+function assertRsaPrivateConsistent(jwk: JsonWebKey): void {
+  if (jwk.kty !== "RSA" || jwk.oth !== undefined) {
+    throw new VaultKeyMismatchError("workspace private key is not a two-prime RSA key");
+  }
+  const n = bigFromB64u(jwk.n);
+  const e = bigFromB64u(jwk.e);
+  const d = bigFromB64u(jwk.d);
+  const p = bigFromB64u(jwk.p);
+  const q = bigFromB64u(jwk.q);
+  const dp = bigFromB64u(jwk.dp);
+  const dq = bigFromB64u(jwk.dq);
+  const qi = bigFromB64u(jwk.qi);
+  const ok =
+    p > 1n &&
+    q > 1n &&
+    p * q === n &&
+    d > 0n &&
+    d < n &&
+    d % (p - 1n) === dp &&
+    d % (q - 1n) === dq &&
+    (e * dp) % (p - 1n) === 1n &&
+    (e * dq) % (q - 1n) === 1n &&
+    (qi * q) % p === 1n;
+  if (!ok) {
+    throw new VaultKeyMismatchError(
+      "workspace private exponent does not match its public key",
+    );
+  }
+}
+
+/**
+ * Read the secret every workspace-scoped key derives from: the JWK `d` of the
+ * workspace private key, after checking the kid and that `d` belongs to it.
+ * Imports a PKCS8 string only transiently (see deriveWorkspaceDataKey).
+ */
+async function workspaceSecret(
   privateKey: CryptoKey | string,
   wsId: string,
   kid: string,
-): Promise<DataKey> {
+): Promise<Uint8Array> {
   requireId("wsId", wsId);
   requireId("kid", kid);
   const key =
@@ -107,11 +160,76 @@ export async function deriveWorkspaceDataKey(
   if (actualKid !== kid) {
     throw new Error("kid does not match the workspace private key");
   }
+  assertRsaPrivateConsistent(jwk);
+  return fromBase64Url(jwk.d);
+}
+
+/**
+ * Derive the data key for a workspace scope:
+ * HKDF-SHA256(ikm = JWK `d` of the workspace private key, salt = wsId,
+ * info = "dekimu/wdk/v1|" + kid).
+ *
+ * `privateKey` is either an extractable RSA private key or the base64url PKCS8
+ * a member holds right after unwrapping their grant. importPrivateKeyPkcs8
+ * returns a non-extractable handle, so derive from the PKCS8 at that moment;
+ * it is imported here only transiently. The kid is checked against the key so
+ * a wrong pairing fails here rather than producing blobs nobody can open, and
+ * `d` is checked against the public key (VaultKeyMismatchError), so a server
+ * that knows only the public key cannot hand out a key whose `d` it chose.
+ */
+export async function deriveWorkspaceDataKey(
+  privateKey: CryptoKey | string,
+  wsId: string,
+  kid: string,
+): Promise<DataKey> {
+  const d = await workspaceSecret(privateKey, wsId, kid);
   return {
     scope: `ws:${wsId}`,
     kid,
-    key: await hkdfAesKey(fromBase64Url(jwk.d), wsId, WDK_INFO_PREFIX + kid),
+    key: await hkdfAesKey(d, wsId, WDK_INFO_PREFIX + kid),
   };
+}
+
+/** A workspace MAC key (wmk): one per workspace key (kid). */
+export interface WorkspaceMacKey {
+  wsId: string;
+  kid: string;
+  /** Non-extractable HMAC-SHA-256 key, usages sign + verify. */
+  key: CryptoKey;
+}
+
+/**
+ * Derive the workspace MAC key for a workspace key:
+ * HKDF-SHA256(ikm = JWK `d` of the workspace private key, salt = wsId,
+ * info = "dekimu/wmk/v1|" + kid) → HMAC-SHA-256.
+ *
+ * Only a holder of the workspace private key can compute it, so a MAC under it
+ * proves possession to other holders without revealing the key. Same inputs
+ * and the same kid and `d` checks as deriveWorkspaceDataKey.
+ */
+export async function deriveWorkspaceMacKey(
+  privateKey: CryptoKey | string,
+  wsId: string,
+  kid: string,
+): Promise<WorkspaceMacKey> {
+  const d = await workspaceSecret(privateKey, wsId, kid);
+  const enc = new TextEncoder();
+  const base = await crypto.subtle.importKey("raw", toBuffer(d), "HKDF", false, [
+    "deriveKey",
+  ]);
+  const key = await crypto.subtle.deriveKey(
+    {
+      name: "HKDF",
+      hash: "SHA-256",
+      salt: toBuffer(enc.encode(wsId)),
+      info: toBuffer(enc.encode(WMK_INFO_PREFIX + kid)),
+    },
+    base,
+    { name: "HMAC", hash: "SHA-256", length: 256 },
+    false,
+    ["sign", "verify"],
+  );
+  return { wsId, kid, key };
 }
 
 /**
