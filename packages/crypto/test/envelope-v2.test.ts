@@ -295,7 +295,7 @@ describe("zkv1 compatibility", () => {
   it("an unknown version is refused", async () => {
     const enc = await encryptBlob("x", wdk, ctx);
     await expect(
-      decryptBlob({ ...enc, v: "zkv3" as "zkv2" }, { dataKey: wdk }, ctx),
+      decryptBlob({ ...enc, v: "zkv9" as "zkv2" }, { dataKey: wdk }, ctx),
     ).rejects.toThrow("unknown version");
   });
 });

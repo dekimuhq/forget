@@ -1,11 +1,20 @@
-import { IV_BYTES, RSA_ALGORITHM, VAULT_VERSION_V2 } from "./types.js";
+import {
+  BLOB_ALGS,
+  IV_BYTES,
+  RESERVED_HYBRID_ALG,
+  RSA_ALGORITHM,
+  VAULT_VERSION_V2,
+  VAULT_VERSION_V3,
+} from "./types.js";
 import type {
+  BlobAlg,
   BlobClass,
   BlobContext,
   BlobPurpose,
   DataKey,
   EncryptedContent,
   EncryptedContentV2,
+  EncryptedContentV3,
   ExpectedBlobContext,
 } from "./types.js";
 import { toBase64Url, fromBase64Url, toBuffer } from "./encoding.js";
@@ -24,6 +33,10 @@ const PURPOSES: readonly BlobPurpose[] = ["field", "file", "backup", "share"];
 export const WDK_INFO_PREFIX = "dekimu/wdk/v1|";
 export const PDK_INFO = "dekimu/pdk/v1";
 export const WMK_INFO_PREFIX = "dekimu/wmk/v1|";
+/** Generation 2: derived from the independent random `wsk`, never from RSA. */
+export const WDK_V2_INFO_PREFIX = "dekimu/wdk/v2|";
+export const WMK_V2_INFO_PREFIX = "dekimu/wmk/v2|";
+export const WSK_BYTES = 32;
 
 /** Thrown when a blob's header does not match what the reader asked for. */
 export class BlobContextError extends Error {
@@ -240,13 +253,89 @@ export async function deriveWorkspaceMacKey(
 export async function derivePersonalDataKey(
   vaultKey: CryptoKey,
   userId: string,
+  opts?: { gen?: 2 },
 ): Promise<DataKey> {
   requireId("userId", userId);
   const raw = new Uint8Array(await crypto.subtle.exportKey("raw", vaultKey));
   return {
+    ...(opts?.gen === 2 ? { gen: 2 as const } : {}),
     scope: `u:${userId}`,
     key: await hkdfAesKey(raw, userId, PDK_INFO),
   };
+}
+
+// ── Generation 2: workspace keys from an independent secret ──────
+
+/**
+ * A fresh workspace secret (`wsk`): 32 random bytes minted with each workspace
+ * key epoch and carried inside the member wrap beside the RSA private key.
+ *
+ * Why it exists: a data key derived from the RSA private exponent `d` is only
+ * as strong as RSA. The public key is public, so anyone able to factor it
+ * recovers `d`, derives the key and opens every member blob using ciphertext the
+ * server already holds. `wsk` has no mathematical link to the RSA key, so that
+ * attack gets nothing; RSA then protects only the wraps and inbound blobs.
+ */
+export function generateWorkspaceSecret(): Uint8Array {
+  return crypto.getRandomValues(new Uint8Array(WSK_BYTES));
+}
+
+function requireWsk(wsk: Uint8Array): void {
+  if (!(wsk instanceof Uint8Array) || wsk.length !== WSK_BYTES) {
+    throw new Error(`wsk must be ${WSK_BYTES} bytes`);
+  }
+}
+
+/**
+ * Generation-2 workspace data key:
+ * HKDF-SHA256(ikm = wsk, salt = wsId, info = "dekimu/wdk/v2|" + kid).
+ * Writes `zkv3`. Unlike the v1 derivation there is no RSA key to check `d`
+ * against; the caller must have taken `wsk` from a wrap whose private key
+ * passed deriveWorkspaceDataKey's kid check (the wrap is what binds `wsk` to
+ * the pinned workspace key).
+ */
+export async function deriveWorkspaceDataKeyV2(
+  wsk: Uint8Array,
+  wsId: string,
+  kid: string,
+): Promise<DataKey> {
+  requireWsk(wsk);
+  requireId("wsId", wsId);
+  requireId("kid", kid);
+  return {
+    gen: 2,
+    scope: `ws:${wsId}`,
+    kid,
+    key: await hkdfAesKey(wsk, wsId, WDK_V2_INFO_PREFIX + kid),
+  };
+}
+
+/** Generation-2 workspace MAC key: HKDF(wsk, wsId, "dekimu/wmk/v2|" + kid) → HMAC-SHA-256. */
+export async function deriveWorkspaceMacKeyV2(
+  wsk: Uint8Array,
+  wsId: string,
+  kid: string,
+): Promise<WorkspaceMacKey> {
+  requireWsk(wsk);
+  requireId("wsId", wsId);
+  requireId("kid", kid);
+  const enc = new TextEncoder();
+  const base = await crypto.subtle.importKey("raw", toBuffer(wsk), "HKDF", false, [
+    "deriveKey",
+  ]);
+  const key = await crypto.subtle.deriveKey(
+    {
+      name: "HKDF",
+      hash: "SHA-256",
+      salt: toBuffer(enc.encode(wsId)),
+      info: toBuffer(enc.encode(WMK_V2_INFO_PREFIX + kid)),
+    },
+    base,
+    { name: "HMAC", hash: "SHA-256", length: 256 },
+    false,
+    ["sign", "verify"],
+  );
+  return { wsId, kid, key };
 }
 
 // ── AAD ───────────────────────────────────────────────────────────
@@ -278,16 +367,21 @@ function checkContext(ctx: BlobContext): void {
 }
 
 /**
- * AAD = UTF-8(JCS({v, cls, scope, kid, epoch, purpose, coll, rec, field, ver})).
+ * AAD = UTF-8(JCS({v, cls, scope, kid, epoch, purpose, coll, rec, field, ver})),
+ * plus `alg` for zkv3 (pass `alg` to get the zkv3 AAD).
  *
  * The object is flat and holds only strings and non-negative safe integers, so
  * RFC 8785 reduces to: keys sorted by UTF-16 code units, JSON.stringify for
  * each string and integer, no whitespace. Exported for test vectors only.
  */
-export function blobAad(cls: BlobClass, ctx: BlobContext): Uint8Array {
+export function blobAad(
+  cls: BlobClass,
+  ctx: BlobContext,
+  alg?: BlobAlg,
+): Uint8Array {
   checkContext(ctx);
   const obj: Record<string, string | number> = {
-    v: VAULT_VERSION_V2,
+    v: alg === undefined ? VAULT_VERSION_V2 : VAULT_VERSION_V3,
     cls,
     scope: ctx.scope,
     kid: ctx.kid,
@@ -297,6 +391,7 @@ export function blobAad(cls: BlobClass, ctx: BlobContext): Uint8Array {
     rec: ctx.rec,
     field: ctx.field,
     ver: ctx.ver,
+    ...(alg === undefined ? {} : { alg }),
   };
   const body = Object.keys(obj)
     .sort()
@@ -328,9 +423,26 @@ function isDataKey(k: DataKey | CryptoKey): k is DataKey {
  */
 export async function encryptBlob(
   plaintext: string,
+  keyMaterial: DataKey & { gen: 2 },
+  meta: BlobContext,
+): Promise<EncryptedContentV3>;
+export async function encryptBlob(
+  plaintext: string,
+  keyMaterial: CryptoKey,
+  meta: BlobContext,
+  opts: { v3: true },
+): Promise<EncryptedContentV3>;
+export async function encryptBlob(
+  plaintext: string,
   keyMaterial: DataKey | CryptoKey,
   meta: BlobContext,
-): Promise<EncryptedContentV2> {
+): Promise<EncryptedContentV2>;
+export async function encryptBlob(
+  plaintext: string,
+  keyMaterial: DataKey | CryptoKey,
+  meta: BlobContext,
+  opts?: { v3?: boolean },
+): Promise<EncryptedContentV2 | EncryptedContentV3> {
   const ctx = pickContext(meta);
   const iv = crypto.getRandomValues(new Uint8Array(IV_BYTES));
   const pt = new TextEncoder().encode(plaintext);
@@ -340,19 +452,22 @@ export async function encryptBlob(
     if (keyMaterial.kid !== undefined && keyMaterial.kid !== ctx.kid) {
       throw new BlobContextError("kid");
     }
-    const aad = blobAad("member", ctx);
+    const alg: BlobAlg | undefined = keyMaterial.gen === 2 ? "dk" : undefined;
+    const aad = blobAad("member", ctx, alg);
     const ct = await crypto.subtle.encrypt(
       { name: "AES-GCM", iv: toBuffer(iv), additionalData: toBuffer(aad) },
       keyMaterial.key,
       toBuffer(pt),
     );
-    return {
-      v: VAULT_VERSION_V2,
-      cls: "member",
+    const body = {
+      cls: "member" as const,
       ...ctx,
       iv: toBase64Url(iv),
       data: toBase64Url(new Uint8Array(ct)),
     };
+    return alg === undefined
+      ? { v: VAULT_VERSION_V2, ...body }
+      : { v: VAULT_VERSION_V3, alg, ...body };
   }
 
   if (ctx.ver !== 0) {
@@ -361,7 +476,8 @@ export async function encryptBlob(
   if ((await computeKidForKey(keyMaterial)) !== ctx.kid) {
     throw new BlobContextError("kid", "kid does not match recipientPublicKey");
   }
-  const aad = blobAad("inbound", ctx);
+  const inboundAlg: BlobAlg | undefined = opts?.v3 ? "rsa-oaep-4096" : undefined;
+  const aad = blobAad("inbound", ctx, inboundAlg);
   const contentKey = await crypto.subtle.generateKey(
     { name: "AES-GCM", length: 256 },
     true,
@@ -375,14 +491,16 @@ export async function encryptBlob(
   const wrapped = await crypto.subtle.wrapKey("raw", contentKey, keyMaterial, {
     name: "RSA-OAEP",
   });
-  return {
-    v: VAULT_VERSION_V2,
-    cls: "inbound",
+  const inboundBody = {
+    cls: "inbound" as const,
     ...ctx,
     iv: toBase64Url(iv),
     data: toBase64Url(new Uint8Array(ct)),
     key: toBase64Url(new Uint8Array(wrapped)),
   };
+  return inboundAlg === undefined
+    ? { v: VAULT_VERSION_V2, ...inboundBody }
+    : { v: VAULT_VERSION_V3, alg: inboundAlg, ...inboundBody };
 }
 
 // ── Decrypt ───────────────────────────────────────────────────────
@@ -412,16 +530,16 @@ export interface DecryptedBlob {
  * should treat `cls:"inbound"` content as unauthenticated.
  */
 export async function decryptBlob(
-  enc: EncryptedContentV2 | EncryptedContent,
+  enc: EncryptedContentV3 | EncryptedContentV2 | EncryptedContent,
   keys: BlobKeys,
   expected: ExpectedBlobContext,
 ): Promise<DecryptedBlob> {
   const ctx = pickContext(expected);
   checkContext(ctx);
 
-  if (enc.v !== VAULT_VERSION_V2) {
+  if (enc.v !== VAULT_VERSION_V2 && enc.v !== VAULT_VERSION_V3) {
     if (enc.v !== "zkv1") throw new BlobContextError("v", "unknown version");
-    if (expected.rejectV1) {
+    if (expected.rejectV1 || expected.rejectV2) {
       throw new BlobContextError("v", "zkv1 blob refused in a migrated scope");
     }
     if (!keys.privateKey) throw new Error("privateKey required for zkv1");
@@ -431,6 +549,9 @@ export async function decryptBlob(
     };
   }
 
+  if (enc.v === VAULT_VERSION_V2 && expected.rejectV2) {
+    throw new BlobContextError("v", "zkv2 blob refused in a zkv3 scope");
+  }
   const cls = enc.cls;
   if (cls !== "member" && cls !== "inbound") {
     throw new BlobContextError("cls", "unknown cls");
@@ -438,7 +559,23 @@ export async function decryptBlob(
   for (const f of Object.keys(ctx) as (keyof BlobContext)[]) {
     if (enc[f] !== ctx[f]) throw new BlobContextError(f);
   }
-  const aad = toBuffer(blobAad(cls, ctx));
+  // zkv3 only: `alg` is authenticated and fails closed. Anything not listed,
+  // including the reserved hybrid value, is refused rather than guessed at.
+  let alg: BlobAlg | undefined;
+  if (enc.v === VAULT_VERSION_V3) {
+    const a: unknown = enc.alg;
+    if (a === RESERVED_HYBRID_ALG) {
+      throw new BlobContextError("alg", "hybrid post-quantum alg is reserved, not implemented");
+    }
+    if (typeof a !== "string" || !(BLOB_ALGS as readonly string[]).includes(a)) {
+      throw new BlobContextError("alg", "unknown alg");
+    }
+    if ((cls === "member") !== (a === "dk")) {
+      throw new BlobContextError("alg", "alg does not match cls");
+    }
+    alg = a as BlobAlg;
+  }
+  const aad = toBuffer(blobAad(cls, ctx, alg));
   const iv = fromBase64Url(enc.iv);
   if (iv.length !== IV_BYTES) throw new BlobContextError("iv", "bad iv length");
   const data = toBuffer(fromBase64Url(enc.data));
@@ -453,6 +590,11 @@ export async function decryptBlob(
     if (dk.scope !== ctx.scope) throw new BlobContextError("scope");
     if (dk.kid !== undefined && dk.kid !== ctx.kid) {
       throw new BlobContextError("kid");
+    }
+    // A generation-1 key must not open zkv3 and a generation-2 key must not
+    // open zkv2: the version tag decides which derivation applies.
+    if ((dk.gen === 2) !== (enc.v === VAULT_VERSION_V3)) {
+      throw new BlobContextError("v", "data key generation does not match blob version");
     }
     contentKey = dk.key;
   } else {

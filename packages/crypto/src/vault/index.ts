@@ -60,12 +60,20 @@ export {
   deriveWorkspaceDataKey,
   deriveWorkspaceMacKey,
   derivePersonalDataKey,
+  generateWorkspaceSecret,
+  deriveWorkspaceDataKeyV2,
+  deriveWorkspaceMacKeyV2,
   blobAad,
   BlobContextError,
   WDK_INFO_PREFIX,
   WMK_INFO_PREFIX,
+  WDK_V2_INFO_PREFIX,
+  WMK_V2_INFO_PREFIX,
+  WSK_BYTES,
   PDK_INFO,
 } from "./blob.js";
+export { encodeWorkspaceWrap, decodeWorkspaceWrap } from "./wrap.js";
+export type { WorkspaceWrapPayload } from "./wrap.js";
 export type { BlobKeys, DecryptedBlob, WorkspaceMacKey } from "./blob.js";
 
 // Recovery
@@ -89,9 +97,18 @@ export type {
   ExpectedBlobContext,
   DataKey,
   EncryptedContentV2,
+  EncryptedContentV3,
+  BlobAlg,
 } from "./types.js";
 
-export { VAULT_VERSION, VAULT_VERSION_V2, KID_BYTES } from "./types.js";
+export {
+  VAULT_VERSION,
+  VAULT_VERSION_V2,
+  VAULT_VERSION_V3,
+  BLOB_ALGS,
+  RESERVED_HYBRID_ALG,
+  KID_BYTES,
+} from "./types.js";
 
 // ── High-level flows ──────────────────────────────────────────────
 
