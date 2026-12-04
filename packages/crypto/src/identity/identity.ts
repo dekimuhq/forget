@@ -70,7 +70,9 @@ export type IdentityErrorCode =
   | "homes_shrank"
   | "enc_kid_mismatch"
   | "identity_rollback"
-  | "identity_fork";
+  | "identity_fork"
+  | "member_stmt_rollback"
+  | "identity_superseded";
 
 /**
  * An identity chain failed a check. Soft by design: callers keep the vault
@@ -98,9 +100,18 @@ function requireId(name: string, value: unknown): asserts value is string {
   }
 }
 
-const B64U_32 = /^[A-Za-z0-9_-]{43}$/;
-const B64U_64 = /^[A-Za-z0-9_-]{86}$/;
-const KID = /^[A-Za-z0-9_-]{22}$/;
+/**
+ * Canonical base64url of a fixed length: the regex fixes the length, and the
+ * round trip rejects spare trailing bits, which a decoder ignores. Without it a
+ * signature (which no signature covers) could be re-spelled by anyone, changing
+ * the statement's hash and so raising false forks.
+ */
+function canonicalB64(re: RegExp): { test(s: string): boolean } {
+  return { test: (s) => re.test(s) && toBase64Url(fromBase64Url(s)) === s };
+}
+const B64U_32 = canonicalB64(/^[A-Za-z0-9_-]{43}$/);
+const B64U_64 = canonicalB64(/^[A-Za-z0-9_-]{86}$/);
+const KID = canonicalB64(/^[A-Za-z0-9_-]{22}$/);
 
 async function sha256B64u(bytes: Uint8Array): Promise<string> {
   return toBase64Url(
@@ -145,7 +156,9 @@ const STMT_KEYS = new Set([
 function parseStatement(raw: unknown): IdStatement {
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) fail("malformed");
   const s = raw as Record<string, unknown>;
-  for (const k of Object.keys(s)) if (!STMT_KEYS.has(k)) fail("malformed", `key ${k}`);
+  for (const k of Object.keys(s)) {
+    if (!STMT_KEYS.has(k) || s[k] === undefined) fail("malformed", `key ${k}`);
+  }
   if (s.v !== ID_STMT_VERSION) fail("malformed", "v");
   if (!Number.isSafeInteger(s.seq) || (s.seq as number) < 0) fail("malformed", "seq");
   if (s.prev !== null && (typeof s.prev !== "string" || !B64U_32.test(s.prev))) {
@@ -448,4 +461,115 @@ export async function verifyIdentity(
     homes: [...head.homes],
     succeededFrom,
   };
+}
+
+// ── Another member's statement ────────────────────────────────────
+
+/** A device's pin of another member's identity. */
+export interface MemberIdentityPin {
+  idFp: string;
+  /** seq of the last statement of that member's chain this device saw. */
+  stmtSeq: number;
+  /** idStatementHash of that statement, when the device kept it. */
+  headHash?: string;
+}
+
+export interface VerifyMemberStatementOptions {
+  /** The member the statement must belong to. */
+  userId: string;
+  /** kid of the encryption public key the server returned with the statement. */
+  encKid: string;
+  provider: Ed25519Provider;
+  pinned?: MemberIdentityPin | null;
+  /**
+   * idFps this device knows were superseded (the sealed pins' `superseded`).
+   * A statement of one of them is refused outright, so a server cannot offer
+   * an old identity, whose key may be known to an attacker after a leaked
+   * phrase, as a "changed" key one tap would accept.
+   */
+  superseded?: readonly string[];
+}
+
+export type MemberIdentityChange =
+  /** Same identity as the pin (seq did not go back). */
+  | "none"
+  /** No pin yet: the caller shows the first-contact chip and pins it. */
+  | "first_contact"
+  /** A different identity whose stmt0 `succession` is signed by the pinned one. */
+  | "succeeded"
+  /** A different identity with no proof from the pinned one: blocked until accepted. */
+  | "changed";
+
+export interface MemberStatementVerification {
+  idPub: string;
+  idFp: string;
+  stmtSeq: number;
+  headHash: string;
+  change: MemberIdentityChange;
+}
+
+/**
+ * Check the head statement a server returns for another member (member-key v2):
+ * well-formed, for `userId`, signed by the key it names, naming `encKid`. This
+ * proves the server did not edit the statement; it does not prove the chain
+ * behind it (only the head is given), which is why `change` is judged against
+ * the caller's pin, not trusted on its own.
+ *
+ * With a pin for the same idFp, a lower `stmtSeq` is `member_stmt_rollback` (a
+ * server replaying an older statement, for instance one with a different
+ * encKid) and another version of the pinned statement is `identity_fork`.
+ */
+export async function verifyMemberStatement(
+  stmt: unknown,
+  opts: VerifyMemberStatementOptions,
+): Promise<MemberStatementVerification> {
+  const { userId, encKid, provider, pinned } = opts;
+  requireId("userId", userId);
+  if (typeof encKid !== "string" || !KID.test(encKid)) fail("malformed", "encKid");
+  if (
+    pinned != null &&
+    (typeof pinned.idFp !== "string" ||
+      !B64U_32.test(pinned.idFp) ||
+      !Number.isSafeInteger(pinned.stmtSeq) ||
+      pinned.stmtSeq < 0 ||
+      (pinned.headHash !== undefined &&
+        (typeof pinned.headHash !== "string" || !B64U_32.test(pinned.headHash))))
+  ) {
+    fail("malformed", "pinned");
+  }
+  const s = parseStatement(stmt);
+  if (s.userId !== userId) fail("wrong_user");
+  if (opts.superseded?.includes(await identityFingerprint(s.idPub))) fail("identity_superseded");
+  if (!(await provider.verify(fromBase64Url(s.idPub), signingBytes(s), fromBase64Url(s.sig)))) {
+    fail("bad_signature");
+  }
+  if (s.encKid !== encKid) fail("enc_kid_mismatch");
+  const idFp = await identityFingerprint(s.idPub);
+  let succeededFromPin = false;
+  if (s.succession) {
+    if (s.seq !== 0) fail("bad_succession", "succession after seq 0");
+    if (s.succession.fromIdPub === s.idPub) fail("bad_succession", "same identity");
+    const ok = await provider.verify(
+      fromBase64Url(s.succession.fromIdPub),
+      successionBytes(s.userId, s.idPub),
+      fromBase64Url(s.succession.sig),
+    );
+    if (!ok) fail("bad_succession");
+    succeededFromPin =
+      pinned != null && (await identityFingerprint(s.succession.fromIdPub)) === pinned.idFp;
+  }
+  const headHash = await idStatementHash(s);
+  let change: MemberIdentityChange;
+  if (pinned == null) {
+    change = "first_contact";
+  } else if (pinned.idFp === idFp) {
+    if (s.seq < pinned.stmtSeq) fail("member_stmt_rollback", `${s.seq} < ${pinned.stmtSeq}`);
+    if (s.seq === pinned.stmtSeq && pinned.headHash !== undefined && pinned.headHash !== headHash) {
+      fail("identity_fork", `seq ${s.seq}`);
+    }
+    change = "none";
+  } else {
+    change = succeededFromPin ? "succeeded" : "changed";
+  }
+  return { idPub: s.idPub, idFp, stmtSeq: s.seq, headHash, change };
 }
