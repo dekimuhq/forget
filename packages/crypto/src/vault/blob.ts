@@ -253,6 +253,15 @@ export async function deriveWorkspaceMacKey(
 export async function derivePersonalDataKey(
   vaultKey: CryptoKey,
   userId: string,
+  opts: { gen: 2 },
+): Promise<DataKey & { gen: 2 }>;
+export async function derivePersonalDataKey(
+  vaultKey: CryptoKey,
+  userId: string,
+): Promise<DataKey>;
+export async function derivePersonalDataKey(
+  vaultKey: CryptoKey,
+  userId: string,
   opts?: { gen?: 2 },
 ): Promise<DataKey> {
   requireId("userId", userId);
@@ -286,22 +295,44 @@ function requireWsk(wsk: Uint8Array): void {
   }
 }
 
+/** What a member holds after unwrapping a generation-2 workspace wrap. */
+export interface WorkspaceKeyMaterial {
+  /** The workspace RSA private key (extractable) or its base64url PKCS8. */
+  priv: CryptoKey | string;
+  wsk: Uint8Array;
+}
+
+/**
+ * The wrap is RSA-OAEP to the member's public key, which the server knows and
+ * OAEP is unauthenticated, so the server can mint a wrap with a `wsk` it chose.
+ * What it cannot do is put the real workspace private key in it. So the
+ * derivation takes the whole payload and runs the same checks as generation 1
+ * (kid matches the pinned key, `d` belongs to the public key) on `priv`
+ * before `wsk` is used. A wrap that fails them never yields a key.
+ */
+async function checkWorkspaceMaterial(
+  m: WorkspaceKeyMaterial,
+  wsId: string,
+  kid: string,
+): Promise<void> {
+  requireWsk(m.wsk);
+  await workspaceSecret(m.priv, wsId, kid);
+}
+
 /**
  * Generation-2 workspace data key:
  * HKDF-SHA256(ikm = wsk, salt = wsId, info = "dekimu/wdk/v2|" + kid).
- * Writes `zkv3`. Unlike the v1 derivation there is no RSA key to check `d`
- * against; the caller must have taken `wsk` from a wrap whose private key
- * passed deriveWorkspaceDataKey's kid check (the wrap is what binds `wsk` to
- * the pinned workspace key).
+ * Writes `zkv3`. `wsk` has no link to RSA, but it travels in a wrap anyone with
+ * the public key can forge, so `priv` is checked here (see
+ * checkWorkspaceMaterial). Throws if it fails.
  */
 export async function deriveWorkspaceDataKeyV2(
-  wsk: Uint8Array,
+  material: WorkspaceKeyMaterial,
   wsId: string,
   kid: string,
-): Promise<DataKey> {
-  requireWsk(wsk);
-  requireId("wsId", wsId);
-  requireId("kid", kid);
+): Promise<DataKey & { gen: 2 }> {
+  await checkWorkspaceMaterial(material, wsId, kid);
+  const wsk = material.wsk;
   return {
     gen: 2,
     scope: `ws:${wsId}`,
@@ -310,15 +341,14 @@ export async function deriveWorkspaceDataKeyV2(
   };
 }
 
-/** Generation-2 workspace MAC key: HKDF(wsk, wsId, "dekimu/wmk/v2|" + kid) → HMAC-SHA-256. */
+/** Generation-2 workspace MAC key: HKDF(wsk, wsId, "dekimu/wmk/v2|" + kid) → HMAC-SHA-256. Same checks as deriveWorkspaceDataKeyV2. */
 export async function deriveWorkspaceMacKeyV2(
-  wsk: Uint8Array,
+  material: WorkspaceKeyMaterial,
   wsId: string,
   kid: string,
 ): Promise<WorkspaceMacKey> {
-  requireWsk(wsk);
-  requireId("wsId", wsId);
-  requireId("kid", kid);
+  await checkWorkspaceMaterial(material, wsId, kid);
+  const wsk = material.wsk;
   const enc = new TextEncoder();
   const base = await crypto.subtle.importKey("raw", toBuffer(wsk), "HKDF", false, [
     "deriveKey",

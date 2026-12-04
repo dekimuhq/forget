@@ -31,7 +31,7 @@ let pair: CryptoKeyPair;
 let kid: string;
 let wsk: Uint8Array;
 let wdk1: DataKey;
-let wdk2: DataKey;
+let wdk2: DataKey & { gen: 2 };
 let ctx: BlobContext;
 
 beforeAll(async () => {
@@ -39,7 +39,7 @@ beforeAll(async () => {
   kid = await computeKid(await exportPublicKey(pair.publicKey));
   wsk = generateWorkspaceSecret();
   wdk1 = await deriveWorkspaceDataKey(pair.privateKey, "ws1", kid);
-  wdk2 = await deriveWorkspaceDataKeyV2(wsk, "ws1", kid);
+  wdk2 = await deriveWorkspaceDataKeyV2({ priv: pair.privateKey, wsk }, "ws1", kid);
   ctx = {
     scope: "ws:ws1",
     kid,
@@ -64,7 +64,7 @@ describe("generation-2 workspace keys", () => {
   it("is independent of the RSA key: a key derived from wsk alone opens it, the d-derived key does not", async () => {
     const enc = await encryptBlob("secret", wdk2, ctx);
     // Positive control: re-derive from wsk with no RSA key in sight.
-    const again = await deriveWorkspaceDataKeyV2(wsk, "ws1", kid);
+    const again = await deriveWorkspaceDataKeyV2({ priv: pair.privateKey, wsk }, "ws1", kid);
     expect((await decryptBlob(enc, { dataKey: again }, ctx)).plaintext).toBe("secret");
     // What a party who recovered the RSA private exponent (Shor on the public
     // key) can compute: the generation-1 key. It must not open zkv3, and the
@@ -80,7 +80,11 @@ describe("generation-2 workspace keys", () => {
   });
 
   it("a different wsk gives a different key", async () => {
-    const other = await deriveWorkspaceDataKeyV2(generateWorkspaceSecret(), "ws1", kid);
+    const other = await deriveWorkspaceDataKeyV2(
+      { priv: pair.privateKey, wsk: generateWorkspaceSecret() },
+      "ws1",
+      kid,
+    );
     const enc = await encryptBlob("x", wdk2, ctx);
     await expect(decryptBlob(enc, { dataKey: other }, ctx)).rejects.toThrow();
   });
@@ -115,8 +119,42 @@ describe("generation-2 workspace keys", () => {
   });
 
   it("rejects a wsk of the wrong length", async () => {
-    await expect(deriveWorkspaceDataKeyV2(new Uint8Array(31), "ws1", kid)).rejects.toThrow();
-    await expect(deriveWorkspaceMacKeyV2(new Uint8Array(33), "ws1", kid)).rejects.toThrow();
+    const priv = pair.privateKey;
+    await expect(
+      deriveWorkspaceDataKeyV2({ priv, wsk: new Uint8Array(31) }, "ws1", kid),
+    ).rejects.toThrow();
+    await expect(
+      deriveWorkspaceMacKeyV2({ priv, wsk: new Uint8Array(33) }, "ws1", kid),
+    ).rejects.toThrow();
+  });
+});
+
+describe("a forged wrap cannot choose the key", () => {
+  it("rejects a server-minted wrap: right wsk shape, wrong private key", async () => {
+    const attacker = await generateKeypair();
+    const serverChosen = generateWorkspaceSecret();
+    // The server knows the public key, so it can mint a wrap, but not the real
+    // private key: whatever priv it puts in fails the kid pin.
+    await expect(
+      deriveWorkspaceDataKeyV2({ priv: attacker.privateKey, wsk: serverChosen }, "ws1", kid),
+    ).rejects.toThrow(/kid/);
+    await expect(
+      deriveWorkspaceMacKeyV2({ priv: attacker.privateKey, wsk: serverChosen }, "ws1", kid),
+    ).rejects.toThrow(/kid/);
+    await expect(
+      deriveWorkspaceDataKeyV2({ priv: "AAAA", wsk: serverChosen }, "ws1", kid),
+    ).rejects.toThrow();
+    // Positive control: the real private key with the same wsk shape passes.
+    await expect(
+      deriveWorkspaceDataKeyV2({ priv: pair.privateKey, wsk: serverChosen }, "ws1", kid),
+    ).resolves.toMatchObject({ gen: 2, scope: "ws:ws1" });
+  });
+
+  it("accepts the PKCS8 string form a member holds after unwrapping", async () => {
+    const priv = await exportPrivateKeyPkcs8(pair.privateKey);
+    await expect(
+      deriveWorkspaceDataKeyV2({ priv, wsk }, "ws1", kid),
+    ).resolves.toMatchObject({ gen: 2 });
   });
 });
 
@@ -183,7 +221,7 @@ describe("personal scope generation 2", () => {
 describe("wmk generation 2", () => {
   it("is independent of the RSA key and of generation 1", async () => {
     const m1 = await deriveWorkspaceMacKey(pair.privateKey, "ws1", kid);
-    const m2 = await deriveWorkspaceMacKeyV2(wsk, "ws1", kid);
+    const m2 = await deriveWorkspaceMacKeyV2({ priv: pair.privateKey, wsk }, "ws1", kid);
     const msg = new TextEncoder().encode("entry");
     const s1 = await crypto.subtle.sign("HMAC", m1.key, msg);
     const s2 = await crypto.subtle.sign("HMAC", m2.key, msg);
@@ -206,7 +244,19 @@ describe("wrap payload", () => {
     expect(decodeWorkspaceWrap(priv)).toEqual({ priv });
   });
 
+  it("requireWsk refuses a replayed legacy wrap", async () => {
+    const priv = await exportPrivateKeyPkcs8(pair.privateKey);
+    expect(() => decodeWorkspaceWrap(priv, { requireWsk: true })).toThrow("no wsk");
+    // positive control
+    expect(
+      decodeWorkspaceWrap(encodeWorkspaceWrap(priv, wsk), { requireWsk: true }).wsk,
+    ).toBeDefined();
+  });
+
   it("refuses malformed payloads", () => {
+    expect(() => decodeWorkspaceWrap('{"v":"wk2","priv":"a","wsk":"!!!!"}')).toThrow(
+      "malformed workspace wrap",
+    );
     expect(() => decodeWorkspaceWrap("{")).toThrow();
     expect(() => decodeWorkspaceWrap('{"v":"wk2","priv":"a"}')).toThrow();
     expect(() => decodeWorkspaceWrap('{"v":"wk9","priv":"a","wsk":"AAAA"}')).toThrow();

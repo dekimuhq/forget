@@ -74,7 +74,12 @@ export {
 } from "./blob.js";
 export { encodeWorkspaceWrap, decodeWorkspaceWrap } from "./wrap.js";
 export type { WorkspaceWrapPayload } from "./wrap.js";
-export type { BlobKeys, DecryptedBlob, WorkspaceMacKey } from "./blob.js";
+export type {
+  BlobKeys,
+  DecryptedBlob,
+  WorkspaceKeyMaterial,
+  WorkspaceMacKey,
+} from "./blob.js";
 
 // Recovery
 export {
