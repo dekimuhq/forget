@@ -4,6 +4,29 @@ export const VAULT_VERSION = "zkv1" as const;
 /** Version tag of the context-bound envelope (encryptBlob / decryptBlob). */
 export const VAULT_VERSION_V2 = "zkv2" as const;
 
+/**
+ * Version tag of the post-quantum-ready envelope. Same layout as zkv2 plus an
+ * authenticated `alg`, and workspace data keys come from an independent random
+ * secret (`wsk`) instead of the RSA private exponent. See
+ * deriveWorkspaceDataKeyV2.
+ */
+export const VAULT_VERSION_V3 = "zkv3" as const;
+
+/**
+ * Key-encapsulation / content-key discriminator carried by zkv3 blobs.
+ * `dk`: member blob under a derived data key (no asymmetric step).
+ * `rsa-oaep-4096`: inbound blob, content key RSA-OAEP wrapped.
+ */
+export const BLOB_ALGS = ["dk", "rsa-oaep-4096"] as const;
+export type BlobAlg = (typeof BLOB_ALGS)[number];
+
+/**
+ * Reserved, NOT implemented: hybrid X25519 + ML-KEM-768 (both shared secrets
+ * through HKDF, so breaking one half alone breaks nothing). Readers and
+ * writers fail closed on it until it ships. ML-KEM alone is never admitted.
+ */
+export const RESERVED_HYBRID_ALG = "x25519-mlkem768-hkdf" as const;
+
 /** PBKDF2 iteration count — OWASP 2023 recommendation for SHA-256. */
 export const KDF_ITERATIONS = 600_000;
 
@@ -115,10 +138,18 @@ export interface BlobContext {
 export interface ExpectedBlobContext extends BlobContext {
   /** Refuse zkv1 blobs (set once a scope has been migrated). */
   rejectV1?: boolean;
+  /** Refuse zkv1 and zkv2 blobs (set once a workspace is on `wsk`, zkv3). */
+  rejectV2?: boolean;
 }
 
 /** A symmetric data key derived for one scope. */
 export interface DataKey {
+  /**
+   * 2 = derived from `wsk` (writes zkv3). Absent = generation 1, derived from
+   * the RSA private exponent (writes zkv2) and kept only so existing blobs
+   * stay readable until they are re-sealed.
+   */
+  gen?: 2;
   scope: BlobScope;
   /** Set for workspace keys, where the kid is part of the derivation. */
   kid?: string;
@@ -130,6 +161,19 @@ export interface DataKey {
 export interface EncryptedContentV2 extends BlobContext {
   v: typeof VAULT_VERSION_V2;
   cls: BlobClass;
+  /** Base64url-encoded IV. */
+  iv: string;
+  /** Base64url-encoded AES-256-GCM ciphertext. */
+  data: string;
+  /** `inbound` only: base64url RSA-OAEP-wrapped content key. */
+  key?: string;
+}
+
+/** zkv3 envelope: zkv2 plus an authenticated `alg`. */
+export interface EncryptedContentV3 extends BlobContext {
+  v: typeof VAULT_VERSION_V3;
+  cls: BlobClass;
+  alg: BlobAlg;
   /** Base64url-encoded IV. */
   iv: string;
   /** Base64url-encoded AES-256-GCM ciphertext. */
