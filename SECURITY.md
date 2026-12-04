@@ -29,6 +29,16 @@ This project follows a **90-day responsible-disclosure window**, starting from t
 - After 90 days you are free to publish your findings whether or not a fix has shipped. If we need an extension we will ask before day 75; we will not extend unilaterally.
 - For trivial issues (cosmetic, not exploitable) we may publish sooner, in coordination with you.
 
+## Report quality
+
+Reports are read by people, so each one needs to be worth a person's time.
+
+- **A reproducible proof of concept is required.** Give the exact version or commit, the steps or a minimal script, what you expected and what happened. A report we cannot reproduce cannot be fixed.
+- **AI-assisted research is welcome; unverified output is not.** If a tool or a language model found the issue, you still have to run the proof of concept yourself and confirm it works before you send it.
+- **No bulk or unvalidated scanner output.** Raw reports from scanners, dependency checkers or model-generated lists of "possible issues" are closed without a reply. Send one validated issue per report.
+- **Theoretical findings need a realistic attack path.** "This pattern is usually unsafe" is not a vulnerability; "this input from this attacker causes this effect here" is.
+- Reports that look fabricated, or that repeat unvalidated claims after we have asked for a proof of concept, may be ignored from then on.
+
 ## Scope
 
 | Package | In scope |
