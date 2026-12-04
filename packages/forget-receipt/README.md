@@ -5,6 +5,8 @@ Signed receipts for [Proof of Forgetting](https://github.com/dekimuhq/forget):
 - **`forget.destruction.v1`** — an Ed25519 signature over `{kind, alg, subjectKeyIdHash, kekKeyId, destroyedAt, priorRosterRoot, newRosterRoot}`. It binds a subject to BOTH the prior roster root (where the subject was present) and the new root (where it is absent).
 - **`forget.model-disposition.v1`** — how the subject's data was handled in any model trained on it (`not_trained`, `retrained`, `unlearned`, `scoped_exclusion`), bound to a destruction receipt through `destructionClaimId`. `retrained` and `unlearned` carry training-set roster roots and are verified with Merkle evidence from `@dekimuhq/forget-roster`.
 
+> **What a disposition attests.** A procedure the signer states it performed: no training, a documented exclusion, a retrain from a set without the subject, or an unlearning method. It does not say that a model "forgot" or "no longer knows" the subject; the Merkle evidence covers the training-set roster, not the weights, and unlearning is approximate. See SPEC §5.5.
+
 Verification recomputes the signed view, so any tampered field invalidates the signature.
 
 ```bash
