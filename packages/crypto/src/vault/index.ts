@@ -81,6 +81,16 @@ export type {
   WorkspaceMacKey,
 } from "./blob.js";
 
+// Passkey (WebAuthn PRF) wrap: pure PRF -> KEK -> AES-GCM, nothing else
+export {
+  wrapWithPrf,
+  unwrapWithPrf,
+  derivePrfKek,
+  PRF_WRAP_VERSION,
+  PRF_KEK_INFO_PREFIX,
+} from "./prf.js";
+export type { PrfWrap, PrfWrapContext } from "./prf.js";
+
 // Recovery
 export {
   generateRecoveryPhrase,
