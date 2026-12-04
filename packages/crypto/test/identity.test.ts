@@ -39,7 +39,7 @@ async function vaultKeyFrom(raw: Uint8Array): Promise<CryptoKey> {
 const KAT_K = Uint8Array.from({ length: 32 }, (_, i) => i);
 const KAT_USER = "u_kat";
 const KID_A = "AAAAAAAAAAAAAAAAAAAAAA";
-const KID_B = "BBBBBBBBBBBBBBBBBBBBBB";
+const KID_B = "BAAAAAAAAAAAAAAAAAAAAA";
 
 async function expectCode(p: Promise<unknown>, code: string): Promise<void> {
   const err = await p.then(
@@ -355,7 +355,7 @@ describe("identity chain", () => {
 
   it("a pin for another identity is left to the caller (no throw)", async () => {
     const chain = await chain3();
-    const pinned = { idFp: other.idFp, stmtSeq: 9, headHash: chain[0]!.sig.slice(0, 43) };
+    const pinned = { idFp: other.idFp, stmtSeq: 9, headHash: await idStatementHash(chain[0]!) };
     const r = await verifyIdentity(chain.slice(0, 1), { identity: me, encKid: KID_A, provider: p, pinned });
     expect(r.state).toBe("verified");
     expect(await verifyIdentity(null, { identity: me, encKid: KID_A, provider: p, pinned })).toEqual({

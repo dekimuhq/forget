@@ -71,7 +71,8 @@ export type IdentityErrorCode =
   | "enc_kid_mismatch"
   | "identity_rollback"
   | "identity_fork"
-  | "member_stmt_rollback";
+  | "member_stmt_rollback"
+  | "identity_superseded";
 
 /**
  * An identity chain failed a check. Soft by design: callers keep the vault
@@ -99,9 +100,18 @@ function requireId(name: string, value: unknown): asserts value is string {
   }
 }
 
-const B64U_32 = /^[A-Za-z0-9_-]{43}$/;
-const B64U_64 = /^[A-Za-z0-9_-]{86}$/;
-const KID = /^[A-Za-z0-9_-]{22}$/;
+/**
+ * Canonical base64url of a fixed length: the regex fixes the length, and the
+ * round trip rejects spare trailing bits, which a decoder ignores. Without it a
+ * signature (which no signature covers) could be re-spelled by anyone, changing
+ * the statement's hash and so raising false forks.
+ */
+function canonicalB64(re: RegExp): { test(s: string): boolean } {
+  return { test: (s) => re.test(s) && toBase64Url(fromBase64Url(s)) === s };
+}
+const B64U_32 = canonicalB64(/^[A-Za-z0-9_-]{43}$/);
+const B64U_64 = canonicalB64(/^[A-Za-z0-9_-]{86}$/);
+const KID = canonicalB64(/^[A-Za-z0-9_-]{22}$/);
 
 async function sha256B64u(bytes: Uint8Array): Promise<string> {
   return toBase64Url(
@@ -146,7 +156,9 @@ const STMT_KEYS = new Set([
 function parseStatement(raw: unknown): IdStatement {
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) fail("malformed");
   const s = raw as Record<string, unknown>;
-  for (const k of Object.keys(s)) if (!STMT_KEYS.has(k)) fail("malformed", `key ${k}`);
+  for (const k of Object.keys(s)) {
+    if (!STMT_KEYS.has(k) || s[k] === undefined) fail("malformed", `key ${k}`);
+  }
   if (s.v !== ID_STMT_VERSION) fail("malformed", "v");
   if (!Number.isSafeInteger(s.seq) || (s.seq as number) < 0) fail("malformed", "seq");
   if (s.prev !== null && (typeof s.prev !== "string" || !B64U_32.test(s.prev))) {
@@ -469,6 +481,13 @@ export interface VerifyMemberStatementOptions {
   encKid: string;
   provider: Ed25519Provider;
   pinned?: MemberIdentityPin | null;
+  /**
+   * idFps this device knows were superseded (the sealed pins' `superseded`).
+   * A statement of one of them is refused outright, so a server cannot offer
+   * an old identity, whose key may be known to an attacker after a leaked
+   * phrase, as a "changed" key one tap would accept.
+   */
+  superseded?: readonly string[];
 }
 
 export type MemberIdentityChange =
@@ -520,6 +539,7 @@ export async function verifyMemberStatement(
   }
   const s = parseStatement(stmt);
   if (s.userId !== userId) fail("wrong_user");
+  if (opts.superseded?.includes(await identityFingerprint(s.idPub))) fail("identity_superseded");
   if (!(await provider.verify(fromBase64Url(s.idPub), signingBytes(s), fromBase64Url(s.sig)))) {
     fail("bad_signature");
   }

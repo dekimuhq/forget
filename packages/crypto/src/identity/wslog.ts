@@ -71,6 +71,8 @@ export type WsLogErrorCode =
   | "signer_not_keyholder"
   | "superseded_signer"
   | "rotate_not_allowed"
+  /** A member signed after a bind this verifier cannot check (no workspace MAC key yet). */
+  | "bind_unverifiable"
   | "bad_genesis"
   | "bad_migrated"
   | "bad_bind"
@@ -120,9 +122,13 @@ function fail(
 
 // ── Formats ───────────────────────────────────────────────────────
 
-const B64U_32 = /^[A-Za-z0-9_-]{43}$/;
-const B64U_64 = /^[A-Za-z0-9_-]{86}$/;
-const KID = /^[A-Za-z0-9_-]{22}$/;
+/** Canonical fixed-length base64url: see identity.ts; `sig` is not covered by any signature. */
+function canonicalB64(re: RegExp): { test(s: string): boolean } {
+  return { test: (s) => re.test(s) && toBase64Url(fromBase64Url(s)) === s };
+}
+const B64U_32 = canonicalB64(/^[A-Za-z0-9_-]{43}$/);
+const B64U_64 = canonicalB64(/^[A-Za-z0-9_-]{86}$/);
+const KID = canonicalB64(/^[A-Za-z0-9_-]{22}$/);
 
 function isWellFormed(s: string): boolean {
   return !/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(s);
@@ -262,7 +268,9 @@ function parseMember(raw: unknown, what: string): WsLogMemberRecord {
 /** Shape check of an entry that came from storage. Signatures are checked elsewhere. */
 function parseEntry(raw: unknown): WsLogEntry {
   const e = plainObject(raw, "entry");
-  for (const k of Object.keys(e)) if (!ENTRY_KEYS.has(k)) fail("malformed", `key ${k}`);
+  for (const k of Object.keys(e)) {
+    if (!ENTRY_KEYS.has(k) || e[k] === undefined) fail("malformed", `key ${k}`);
+  }
   if (e.v !== WSLOG_VERSION) fail("malformed", "v");
   if (typeof e.wsId !== "string" || e.wsId === "" || !isWellFormed(e.wsId)) {
     fail("malformed", "wsId");
@@ -548,11 +556,21 @@ function checkHistory(
  * Member keys (the D8 rule): a member's idFp is only ever set by genesis,
  * migrated, add (all signed by a keyholder) or a `bind` whose `kp` verifies
  * under `mac`. A `bind` without a checkable proof is recorded as a claim
- * (`unproven`) and gives its holder no signing rights. Any entry that would
- * change a member's bound idFp or encKid, or name an idFp the device's history
- * for that member contradicts, throws `member_key_changed` with the entry's
- * seq and the new idFp; the caller accepts per workspace by adding
- * `{ idFp, fromSeq: seq }` to `idHist[userId]`.
+ * (`unproven`) and gives its holder no signing rights; a verifier without `mac`
+ * that meets a later entry signed by such a holder throws `bind_unverifiable`
+ * (not the hostile-log code), since it cannot tell yet.
+ *
+ * Member keys: any entry that would change a member's bound idFp, or name an
+ * idFp the device's history for that member contradicts, throws
+ * `member_key_changed` with the entry's seq and the new idFp; the caller
+ * accepts per workspace by adding `{ idFp, fromSeq: seq }` to
+ * `idHist[userId]`. A wrap replaced through `add` with the same bound idFp and
+ * a new encKid needs no acceptance. A `bind` naming an encKid other than the
+ * recorded wrap's is always refused and cannot be accepted: replace the wrap
+ * with an `add`. An `add` that changes or removes a keyholder's identity is
+ * accepted the same way as a changed idFp. A holder under YOUR uref carrying
+ * another idFp is `member_key_changed` too, when id's `urefs` or your own
+ * entries tell this verifier which uref is yours.
  *
  * Rollback and forks: with `pin`, a log shorter than `pin.seq` is
  * `log_rollback` and a different entry at `pin.seq` is `log_fork`.
@@ -680,7 +698,11 @@ export async function verifyWsLog(
     // Signer authority.
     if (i > 0) {
       const holder = state.get(e.signer.uref);
-      if (!holder || holder.idFp !== signerFp) fail("signer_not_keyholder", `seq ${i}`);
+      if (!holder || holder.idFp !== signerFp) {
+        // A bind this verifier cannot check is not hostile by itself: say so.
+        if (holder && !macOk && holder.claimedIdFp === signerFp) fail("bind_unverifiable", `seq ${i}`);
+        fail("signer_not_keyholder", `seq ${i}`);
+      }
     }
 
     const sinceSeq = i;
@@ -707,12 +729,23 @@ export async function verifyWsLog(
         const m = e.member!;
         const cur = state.get(m.uref);
         if (cur) {
-          if (cur.idFp === m.idFp && cur.encKid === m.encKid) fail("duplicate_add", `seq ${i}`);
-          fail("member_key_changed", "add over an existing keyholder", {
-            seq: i, uref: m.uref, userId: userOf(m.uref), idFp: m.idFp,
-          });
+          if (cur.idFp === m.idFp && cur.encKid === m.encKid && cur.wrapHash === m.wrapHash) {
+            fail("duplicate_add", `seq ${i}`);
+          }
+          // A replaced wrap keeps the member's identity: allowed (the signer is a
+          // keyholder and the identity is unchanged). Any other change of
+          // identity is D8: the device must already trust the new idFp for this
+          // member here, which is how it is accepted.
+          if (cur.idFp !== m.idFp) {
+            const trusted = trustedAt(userOf(m.uref), i);
+            if (m.idFp === null || trusted !== m.idFp) {
+              fail("member_key_changed", "add changes a keyholder's identity", {
+                seq: i, uref: m.uref, userId: userOf(m.uref), idFp: m.idFp,
+              });
+            }
+          }
         }
-        if (m.idFp !== null) gateKey(m.uref, m.idFp, i, null);
+        if (m.idFp !== null) gateKey(m.uref, m.idFp, i, cur?.idFp ?? null);
         state.set(m.uref, { ...m, claimedIdFp: null, sinceSeq });
         break;
       }
@@ -752,6 +785,15 @@ export async function verifyWsLog(
         fail("rotate_not_allowed");
     }
     hashes.push(await wsLogEntryHash(e));
+  }
+
+  if (self && selfUref !== null) {
+    const holder = state.get(selfUref);
+    if (holder && holder.idFp !== null && holder.idFp !== self.identity.idFp) {
+      fail("member_key_changed", "another identity under your uref", {
+        seq: holder.sinceSeq, uref: selfUref, userId: self.identity.userId, idFp: holder.idFp,
+      });
+    }
   }
 
   const headSeq = entries.length - 1;

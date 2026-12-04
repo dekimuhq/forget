@@ -36,7 +36,12 @@ import { toBase64Url } from "../src/vault/encoding.js";
 
 const provider = webCryptoEd25519;
 const enc = (s: string): Uint8Array => new TextEncoder().encode(s);
-const kidOf = (s: string): string => s.padEnd(22, "_").slice(0, 22);
+/** A canonical 22-char kid (16 bytes) derived from a label. */
+const kidOf = (s: string): string => {
+  const b = new Uint8Array(16);
+  b.set(enc(s).slice(0, 16));
+  return toBase64Url(b);
+};
 
 /** What the tests give id's role: a per-user secret, and urefs derived from it per workspace. */
 const USERS = ["u_alice", "u_bob", "u_carol", "u_srv"];
@@ -330,14 +335,113 @@ describe("workspace key log", () => {
     await expectWsError(verifyWsLog([...log, early], opts(wsId)), "signer_not_keyholder");
   });
 
-  it("a duplicate add is refused; an add over a keyholder with other keys is D8", async () => {
+  it("a duplicate add is refused; a replaced wrap keeps the identity; any identity change through add is D8", async () => {
     const wsId = "ws_team";
     let log = await genesis(wsId, alice, KA);
     log = await append(wsId, log, alice, { type: "add", member: await member(bob, "u_bob", KB, 2) });
     const dup = await append(wsId, log, alice, { type: "add", member: await member(bob, "u_bob", KB, 2) });
     await expectWsError(verifyWsLog(dup, opts(wsId)), "duplicate_add");
-    const other = await append(wsId, log, alice, { type: "add", member: await member(bob, "u_bob", KC, 7) });
-    await expectWsError(verifyWsLog(other, opts(wsId)), "member_key_changed");
+    // Same identity, a new wrap under a new encKid: a regrant, no acceptance needed.
+    const regrant = await append(wsId, log, alice, { type: "add", member: await member(bob, "u_bob", KC, 7) });
+    const v = verified(await verifyWsLog(regrant, opts(wsId)));
+    const bobM = v.members.find((m) => m.userId === "u_bob")!;
+    expect(bobM.encKid).toBe(KC);
+    expect(bobM.idFp).toBe(bob.idFp);
+    // A different identity through add is D8, and is accepted per workspace like a bind.
+    const swap = await append(wsId, log, alice, { type: "add", member: await member(bobNew, "u_bob", KB, 2) });
+    const err = await expectWsError(verifyWsLog(swap, opts(wsId)), "member_key_changed");
+    verified(
+      await verifyWsLog(
+        swap,
+        opts(wsId, {
+          idHist: { u_bob: [{ idFp: bob.idFp, fromSeq: 1 }, { idFp: bobNew.idFp, fromSeq: err.detail.seq! }] },
+        }),
+      ),
+    );
+    // Dropping an identity through add is always refused.
+    const drop = await append(wsId, log, alice, { type: "add", member: await member(null, "u_bob", KB, 2) });
+    await expectWsError(
+      verifyWsLog(drop, opts(wsId, { idHist: { u_bob: [{ idFp: bob.idFp, fromSeq: 1 }] } })),
+      "member_key_changed",
+    );
+  });
+
+  it("bind_server_identity_on_wrap_holder_refused: the same attack through add over a v1 holder", async () => {
+    const wsId = "ws_team";
+    const log = await attackLog(wsId); // bob holds a v1 wrap (idFp null); srv is a keyholder
+    const viaAdd = await append(wsId, log, srv, { type: "add", member: await member(srv, "u_bob", KB, 2) });
+    const err = await expectWsError(verifyWsLog(viaAdd, opts(wsId)), "member_key_changed");
+    expect(err.detail.userId).toBe("u_bob");
+  });
+
+  it("a verifier without the MAC key cannot judge a member who signed after an unproven bind: bind_unverifiable", async () => {
+    const wsId = "ws_team";
+    const mac = await wsMac(wsId);
+    let log = await attackLog(wsId);
+    log = await append(wsId, log, alice, { type: "bind", member: await member(bob, "u_bob", KB, 2), mac });
+    log = await append(wsId, log, bob, { type: "add", member: await member(null, "u_carol", KC, 3) });
+    // With the key: bob is bound and may sign.
+    verified(await verifyWsLog(log, opts(wsId, { mac })));
+    // Without it the verifier cannot tell, and says so instead of calling the log hostile.
+    await expectWsError(verifyWsLog(log, opts(wsId)), "bind_unverifiable");
+    // A bind that really carries no valid proof is still signer_not_keyholder for a verifier that could check.
+    const bare = await append(wsId, await attackLog(wsId), alice, {
+      type: "bind", member: await member(bob, "u_bob", KB, 2),
+    });
+    const forgedSig = [...bare, await mk(bob, { wsId, log: bare, type: "v2only" })];
+    await expectWsError(verifyWsLog(forgedSig, opts(wsId, { mac })), "signer_not_keyholder");
+  });
+
+  it("another identity under your own uref is member_key_changed once id's urefs (or your own entries) name it", async () => {
+    const wsId = "ws_team";
+    let log = await genesis(wsId, alice, KA);
+    // An insider keyholder adds bob's uref with their OWN identity.
+    log = await append(wsId, log, alice, { type: "add", member: { ...(await member(carol, "u_bob", KB, 2)) } });
+    const selfBob = { identity: bob, homes: [] };
+    const err = await expectWsError(verifyWsLog(log, opts(wsId, { self: selfBob })), "member_key_changed");
+    expect(err.detail.userId).toBe("u_bob");
+    // Control: the same log is fine for someone whose own uref is not the one named.
+    verified(await verifyWsLog(log, opts(wsId, { self: { identity: carol, homes: [] }, urefs: { u_carol: urefMaps[wsId]!.u_carol! } })));
+  });
+
+  it("non-canonical base64url is refused: a re-spelled sig cannot change an entry's hash", async () => {
+    const wsId = "ws_team";
+    const log = await genesis(wsId, alice, KA);
+    const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    const sig = log[0]!.sig;
+    const alt = sig.slice(0, -1) + alphabet[alphabet.indexOf(sig.at(-1)!) ^ 1];
+    // The control: it decodes to the same 64 bytes.
+    expect(Buffer.from(alt, "base64url").equals(Buffer.from(sig, "base64url"))).toBe(true);
+    await expectWsError(verifyWsLog([{ ...log[0]!, sig: alt }], opts(wsId)), "malformed");
+    // Same for a statement.
+    const stmt = await createIdStatement(bob, { prev: null, encKid: KB, homes: [] });
+    const stmtAlt = { ...stmt, sig: stmt.sig.slice(0, -1) + alphabet[alphabet.indexOf(stmt.sig.at(-1)!) ^ 1] };
+    await expectIdError(verifyMemberStatement(stmtAlt, { userId: "u_bob", encKid: KB, provider }), "malformed");
+  });
+
+  it("history, frozen and undefined fields are validated", async () => {
+    const wsId = "ws_team";
+    const log = await genesis(wsId, alice, KA);
+    const fp = alice.idFp;
+    await expectWsError(
+      verifyWsLog(log, opts(wsId, { idHist: { u_alice: [{ idFp: fp, fromSeq: 3 }, { idFp: fp, fromSeq: 1 }] } })),
+      "malformed",
+    );
+    await expectWsError(verifyWsLog(log, opts(wsId, { idHist: { u_alice: [{ idFp: "x", fromSeq: 0 }] } })), "malformed");
+    await expectWsError(verifyWsLog(log, opts(wsId, { frozen: { [fp]: -1 } })), "malformed");
+    await expectWsError(verifyWsLog(log, opts(wsId, { frozen: { nope: 1 } })), "malformed");
+    await expectWsError(verifyWsLog([{ ...log[0]!, kp: undefined }], opts(wsId)), "malformed");
+  });
+
+  it("a genesis or migrated holder is held to this device's history too", async () => {
+    const wsId = "ws_team";
+    const hist = { u_alice: [{ idFp: bob.idFp, fromSeq: 0 }] };
+    await expectWsError(verifyWsLog(await genesis(wsId, alice, KA), opts(wsId, { idHist: hist })), "member_key_changed");
+    const migrated = await mk(alice, {
+      wsId, log: [], type: "migrated", epoch: 1, wsPubKid: wsKid,
+      wraps: [await member(alice, "u_alice", KA, 1)], wrapIndexDigest: "A".repeat(43), basis: "pinned",
+    });
+    await expectWsError(verifyWsLog([migrated], opts(wsId, { idHist: hist })), "member_key_changed");
   });
 
   it("signer_mismatch: your uref on another key's entry, or one key under two urefs", async () => {
@@ -523,6 +627,13 @@ describe("workspace key log", () => {
     // The device accepted bob's NEW identity in workspace A. B's history is untouched.
     verified(await verifyWsLog(logB, opts("ws_B", { idHist: histB })));
 
+    // Control: history is per workspace by design. Carry A's accepted history into B
+    // and B's own log (bob at his old identity from seq 1) is blocked.
+    await expectWsError(
+      verifyWsLog(logB, opts("ws_B", { idHist: { u_bob: [{ idFp: bob.idFp, fromSeq: 0 }, { idFp: bobNew.idFp, fromSeq: 1 }] } })),
+      "member_key_changed",
+    );
+
     // B's log later binds bob to the new identity: blocked in B until accepted in B.
     const logB2 = await append("ws_B", logB, alice, {
       type: "bind", member: await member(bobNew, "u_bob", KB, 2), mac: await mac("ws_B"),
@@ -564,7 +675,7 @@ describe("workspace key log", () => {
     const migrated = await mk(srv, {
       wsId, log: [], type: "migrated", epoch: 1, wsPubKid: wsKid,
       wraps: [await member(alice, "u_alice", KA, 1), await member(srv, "u_srv", KS, 5)],
-      wrapIndexDigest: "D".repeat(43), basis: "tofu",
+      wrapIndexDigest: "A".repeat(43), basis: "tofu",
     });
     await expectWsError(verifyWsLog([migrated], opts(wsId, { self: await homeSelf(wsId) })), "home_foreign_genesis");
     // Control: the same log on a workspace that is not a home verifies.
@@ -586,13 +697,13 @@ describe("workspace key log", () => {
     const migrated = await mk(alice, {
       wsId, log: [], type: "migrated", epoch: 1, wsPubKid: wsKid,
       wraps: [await member(alice, "u_alice", KA, 1), await member(null, "u_bob", KB, 2)],
-      wrapIndexDigest: "D".repeat(43), basis: "pinned",
+      wrapIndexDigest: "A".repeat(43), basis: "pinned",
     });
     await expectWsError(verifyWsLog([migrated], opts(wsId, { self: await homeSelf(wsId) })), "home_ws_second_keyholder");
     // A home that lists only you, migrated, is fine.
     const solo = await mk(alice, {
       wsId, log: [], type: "migrated", epoch: 1, wsPubKid: wsKid,
-      wraps: [await member(alice, "u_alice", KA, 1)], wrapIndexDigest: "D".repeat(43), basis: "pinned",
+      wraps: [await member(alice, "u_alice", KA, 1)], wrapIndexDigest: "A".repeat(43), basis: "pinned",
     });
     expect(verified(await verifyWsLog([solo], opts(wsId, { self: await homeSelf(wsId) }))).isHome).toBe(true);
   });
@@ -661,6 +772,16 @@ describe("workspace key log", () => {
       const succession = await signSuccession(bob, bobNew.idPub);
       const linked = await createIdStatement(bobNew, { prev: null, encKid: KB, homes: [], succession });
       expect((await verifyMemberStatement(linked, { ...base(bobNew, KB), pinned })).change).toBe("succeeded");
+    });
+
+    it("a superseded identity's statement is refused, not offered as a change", async () => {
+      const [, s1] = await chain(bob, KB);
+      const pinned = { idFp: bobNew.idFp, stmtSeq: 0 };
+      expect((await verifyMemberStatement(s1, { ...base(bob, KB), pinned })).change).toBe("changed");
+      await expectIdError(
+        verifyMemberStatement(s1, { ...base(bob, KB), pinned, superseded: [bob.idFp] }),
+        "identity_superseded",
+      );
     });
 
     it("refuses another user's statement, a wrong encKid, a bad signature, junk", async () => {
