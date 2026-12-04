@@ -9,6 +9,8 @@ A Proof of Forgetting bundle pairs two signed statements from the same issuer:
 
 An optional **model-disposition receipt** (`forget.model-disposition.v1`) records how the subject's data was handled in any model trained on it (never trained on, retrained without it, machine-unlearned, or excluded by a documented filter), bound to the destruction receipt.
 
+It attests the procedure the signer states it followed, not what the model can or cannot output; nothing here shows that a model "forgot" the subject (SPEC §5.5).
+
 ## What a bundle shows, and what it does not
 
 A valid bundle is **tamper-evident**: every signed field is recomputed at verification, so any change invalidates the signature. A third party can check it offline against the issuer's public key, with no call to the issuer.

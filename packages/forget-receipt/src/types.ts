@@ -25,7 +25,7 @@ import type { NonInclusionProof, MembershipProof, SignedRoot } from "@dekimuhq/f
 export type Disposition =
   | "not_trained" // data never entered any training/fine-tuning pipeline
   | "retrained" // model retrained from a set with the subject removed
-  | "unlearned" // machine-unlearning applied (approximate removal)
+  | "unlearned" // an unlearning method applied (approximate; says nothing about what the model can output)
   | "scoped_exclusion"; // held but excluded from training by a documented filter
 
 const DISPOSITIONS: readonly Disposition[] = ["not_trained", "retrained", "unlearned", "scoped_exclusion"];
