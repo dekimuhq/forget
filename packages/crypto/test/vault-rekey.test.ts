@@ -21,7 +21,7 @@ import {
   type RetiredKey,
   type RekeyUnlock,
 } from "../src/vault/index.js";
-import { exportVaultKeyRaw, importVaultKeyRaw } from "../src/vault/derive.js";
+import { exportVaultKeyRaw, importVaultKeyRaw, generateVaultKey } from "../src/vault/derive.js";
 import { toBase64Url } from "../src/vault/encoding.js";
 
 const hex = (u: Uint8Array | Buffer) => Buffer.from(u).toString("hex");
@@ -165,6 +165,12 @@ describe("rekeyVault / openRetired", () => {
       ),
     );
 
+  const credFor = async (pw: string, bundle: VaultBundle, salt: Uint8Array) => ({
+    masterKey: await deriveKey(pw, salt),
+    salt,
+    masterKeyAtOldSalt: await deriveKey(pw, Uint8Array.from(Buffer.from(bundle.salt, "base64url"))),
+  });
+
   const forge = (bundle: VaultBundle, retired: RetiredKey[], kraw: Uint8Array): VaultBundle => ({
     ...bundle,
     retired,
@@ -184,7 +190,7 @@ describe("rekeyVault / openRetired", () => {
     k0raw = await exportVaultKeyRaw(res.vaultKey);
 
     salt1 = generateSalt();
-    r1 = await rekeyVault(u0, { masterKey: await deriveKey(PW1, salt1), salt: salt1 });
+    r1 = await rekeyVault(u0, await credFor(PW1, b0, salt1));
     k1raw = await rawOf(r1.bundle, PW1);
 
     const res1 = await unlockVault(PW1, r1.bundle);
@@ -192,7 +198,7 @@ describe("rekeyVault / openRetired", () => {
     const salt2 = generateSalt();
     r2 = await rekeyVault(
       u1,
-      { masterKey: await deriveKey(PW2, salt2), salt: salt2 },
+      await credFor(PW2, r1.bundle, salt2),
       { leaked: true },
     );
     k2raw = await rawOf(r2.bundle, PW2);
@@ -296,7 +302,7 @@ describe("rekeyVault / openRetired", () => {
 
   it("enforces the retired cap", async () => {
     const s = generateSalt();
-    const cred = { masterKey: await deriveKey("another password", s), salt: s };
+    const cred = await credFor("another password", r1.bundle, s);
     // already one retired, no leak flag
     await expect(rekeyVault(u1, cred)).rejects.toMatchObject({ code: "cap_exceeded" });
     // already two retired, even with the leak flag
@@ -308,7 +314,7 @@ describe("rekeyVault / openRetired", () => {
 
   it("refuses a new keypair whose kid is current or already retired", async () => {
     const s = generateSalt();
-    const cred = { masterKey: await deriveKey("yet another password", s), salt: s };
+    const cred = await credFor("yet another password", r1.bundle, s);
     await expect(
       rekeyVault(u0, cred, { keypair: { privateKey: u0.privateKey, publicKey: u0.publicKey } }),
     ).rejects.toMatchObject({ code: "kid_reused" });
@@ -323,18 +329,44 @@ describe("rekeyVault / openRetired", () => {
 
   it("refuses a credential that still opens the current bundle", async () => {
     const old = Uint8Array.from(Buffer.from(b0.salt, "base64url"));
-    const sameKey = await deriveKey(PW0, old);
+    // the old password re-typed, with a fresh salt: masterKey differs, masterKeyAtOldSalt opens B0
+    const retyped = await credFor(PW0, b0, generateSalt());
+    await expect(rekeyVault(u0, retyped)).rejects.toMatchObject({ code: "credential_unchanged" });
     // same salt
-    await expect(rekeyVault(u0, { masterKey: sameKey, salt: old })).rejects.toMatchObject({
+    await expect(rekeyVault(u0, { ...retyped, salt: old })).rejects.toMatchObject({
       code: "credential_unchanged",
     });
-    // fresh salt label but a master key that unwraps the old bundle
+    // short salt
     await expect(
-      rekeyVault(u0, { masterKey: sameKey, salt: generateSalt() }),
-    ).rejects.toMatchObject({ code: "credential_unchanged" });
-    await expect(
-      rekeyVault(u0, { masterKey: sameKey, salt: new Uint8Array(4) }),
+      rekeyVault(u0, { ...(await credFor("a different password", b0, new Uint8Array(4))) }),
     ).rejects.toBeInstanceOf(RekeyError);
+  });
+
+  it("refuses a vault key that does not belong to the bundle (first re-key)", async () => {
+    const wrong = await generateVaultKey();
+    const s = generateSalt();
+    await expect(
+      rekeyVault({ ...u0, vaultKey: wrong }, await credFor("fresh password", b0, s)),
+    ).rejects.toMatchObject({ code: "bad_input" });
+  });
+
+  it("refuses a stored generation that is not a non-negative safe integer", async () => {
+    const s = generateSalt();
+    const cred = await credFor("fresh password", b0, s);
+    for (const g of ["3", -1, 1.5, NaN, 2 ** 53, null]) {
+      await expect(
+        rekeyVault({ ...u0, bundle: { ...b0, generation: g as unknown as number } }, cred),
+      ).rejects.toMatchObject({ code: "bad_input" });
+    }
+  });
+
+  it("refuses a supplied keypair whose halves do not match", async () => {
+    const s = generateSalt();
+    await expect(
+      rekeyVault(u0, await credFor("fresh password", b0, s), {
+        keypair: { privateKey: u0.privateKey, publicKey: r1.pub },
+      }),
+    ).rejects.toMatchObject({ code: "bad_input" });
   });
 
   describe("keyring integrity", () => {
@@ -419,6 +451,28 @@ describe("rekeyVault / openRetired", () => {
       );
       const moved = [a!, { ...b!, wrappedVaultKey: { v: "zkv1" as const, iv: toBase64Url(iv), data: toBase64Url(ct) } }];
       expect(await code(openRetired(forge(r2.bundle, moved, k2raw), K2, USER))).toBe("unwrap_failed");
+    });
+
+    it("a public-key binding failure is a RetiredKeyringError, not a raw mismatch", async () => {
+      const [a, b] = r2.bundle.retired!;
+      // entry a's private key presented under entry b's (valid, kid-consistent) public key
+      const kwrap = await deriveRetiredWrapKey(K2, USER);
+      const iv = new Uint8Array(12);
+      const ct = new Uint8Array(
+        await crypto.subtle.encrypt(
+          { name: "AES-GCM", iv, additionalData: Buffer.from(`dekimu/retired/v1|${USER}|${b!.kid}`) },
+          kwrap,
+          k0raw,
+        ),
+      );
+      const forged: RetiredKey = {
+        kid: b!.kid,
+        publicKey: b!.publicKey,
+        wrappedVaultKey: { v: "zkv1", iv: toBase64Url(iv), data: toBase64Url(ct) },
+        encryptedPrivateKey: a!.encryptedPrivateKey,
+        retiredAt: a!.retiredAt,
+      };
+      expect(await code(openRetired(forge(r2.bundle, [forged], k2raw), K2, USER))).toBe("private_key_invalid");
     });
 
     it("a duplicate kid is refused", async () => {

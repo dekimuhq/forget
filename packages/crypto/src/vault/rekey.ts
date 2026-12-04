@@ -340,7 +340,11 @@ export async function openRetired(
       } catch {
         throw new RetiredKeyringError("private_key_invalid");
       }
-      await verifyPublicKeyBinding(priv, entry.publicKey, { kid: entry.kid });
+      try {
+        await verifyPublicKeyBinding(priv, entry.publicKey, { kid: entry.kid });
+      } catch {
+        throw new RetiredKeyringError("private_key_invalid");
+      }
       const pdk = await derivePersonalDataKey(oldKey, userId);
       result.set(entry.kid, { priv, pdk });
     }
@@ -367,10 +371,16 @@ export interface RekeyUnlock {
  * change (for a KDF v2 account: deriveKdfSplit(newPassword, newSalt).vaultMK).
  */
 export interface RekeyCredential {
-  /** The new master key that will wrap the new vault key. */
+  /** The new master key that will wrap the new vault key, derived with `salt`. */
   masterKey: CryptoKey;
   /** The fresh salt the new master key was derived with. */
   salt: Uint8Array;
+  /**
+   * The same new password derived with the CURRENT bundle's salt and the same
+   * KDF parameters. Used only to refuse a password that still unlocks the
+   * current bundle: `masterKey` carries a new salt and can never do that.
+   */
+  masterKeyAtOldSalt: CryptoKey;
 }
 
 export interface RekeyOptions {
@@ -407,9 +417,9 @@ export interface RekeyResult {
  *
  * Refuses (RekeyError): more retired generations than allowed (1, or 2 with
  * `leaked`), a new keypair whose kid is already in the keyring or is the
- * current one, a salt that is short or equal to the current one, and a new
- * master key that still opens the current bundle (the caller must not reuse
- * the old password).
+ * current one, a salt that is short or equal to the current one, a stored
+ * generation that is not a non-negative safe integer, and a new password that
+ * still opens the current bundle (`masterKeyAtOldSalt` unwraps it).
  */
 export async function rekeyVault(
   unlock: RekeyUnlock,
@@ -419,6 +429,18 @@ export async function rekeyVault(
   const { bundle, userId, vaultKey } = unlock;
   requireUserId(userId);
   const now = (opts.now ?? new Date()).toISOString();
+
+  // The unlocked vault key must be the one this bundle is wrapped under.
+  try {
+    const stored = await decryptPrivateKey(bundle.encryptedPrivateKey, vaultKey);
+    await verifyPublicKeyBinding(stored, bundle.publicKey);
+  } catch {
+    throw new RekeyError("bad_input", "vault key does not belong to this bundle");
+  }
+  const generation: unknown = bundle.generation === undefined ? 0 : bundle.generation;
+  if (typeof generation !== "number" || !Number.isSafeInteger(generation) || generation < 0) {
+    throw new RekeyError("bad_input", "stored generation is not a non-negative integer");
+  }
 
   // The unlocked pair must be the bundle's current pair.
   await verifyPublicKeyBinding(unlock.privateKey, bundle.publicKey);
@@ -454,7 +476,7 @@ export async function rekeyVault(
     }
     let opensOld = true;
     try {
-      await decryptVaultKey(bundle.encryptedVaultKey, credential.masterKey);
+      await decryptVaultKey(bundle.encryptedVaultKey, credential.masterKeyAtOldSalt);
     } catch {
       opensOld = false;
     }
@@ -467,6 +489,11 @@ export async function rekeyVault(
 
     const newKeypair = opts.keypair ?? (await generateKeypair());
     const newPublic = await exportPublicKey(newKeypair.publicKey);
+    try {
+      await verifyPublicKeyBinding(newKeypair.privateKey, newPublic);
+    } catch {
+      throw new RekeyError("bad_input", "supplied keypair halves do not match");
+    }
     const newKid = await computeKid(newPublic);
     if (newKid === oldKid || prior.some((p) => p.entry.kid === newKid)) {
       throw new RekeyError("kid_reused", "the new key id is already in the keyring");
@@ -511,7 +538,7 @@ export async function rekeyVault(
         salt: newSalt,
         retired,
         retiredMac,
-        generation: (bundle.generation ?? 0) + 1,
+        generation: generation + 1,
         rekeyedAt: now,
       },
       phrase,
