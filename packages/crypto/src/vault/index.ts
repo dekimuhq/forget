@@ -98,8 +98,34 @@ export {
   validateRecoveryPhrase,
 } from "./recovery.js";
 
+// Re-key after a leaked recovery phrase (bundle v3 keyring)
+export {
+  rekeyVault,
+  openRetired,
+  deriveRetiredWrapKey,
+  deriveRetiredMacKey,
+  RetiredKeyringError,
+  RekeyError,
+  RETIRED_WRAP_INFO,
+  RETIRED_MAC_INFO,
+  RETIRED_AAD_PREFIX,
+  MAX_RETIRED,
+  MAX_RETIRED_LEAKED,
+} from "./rekey.js";
+export type {
+  RekeyUnlock,
+  RekeyCredential,
+  RekeyOptions,
+  RekeyResult,
+  RetiredKeyAccess,
+  RetiredKeyringErrorCode,
+  RekeyErrorCode,
+} from "./rekey.js";
+export { canonicalJson } from "./jcs.js";
+
 // Types
 export type {
+  RetiredKey,
   EncryptedBlob,
   EncryptedContent,
   ExportedPublicKey,

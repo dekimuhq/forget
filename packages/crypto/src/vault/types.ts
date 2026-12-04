@@ -97,6 +97,38 @@ export interface VaultBundle {
   publicKey: ExportedPublicKey;
   /** PBKDF2 salt — stored plaintext, unique per user. */
   salt: string;
+  /**
+   * Keyring of retired generations, newest last. Present only after a vault
+   * re-key (see rekeyVault). Every write of a bundle must carry it through
+   * byte-identical, together with `retiredMac`.
+   */
+  retired?: RetiredKey[];
+  /**
+   * base64url HMAC-SHA-256 over the canonical JSON of `retired`, keyed by
+   * `kmac(vault key)`. Makes truncation or reordering of the keyring detectable
+   * by the holder of the vault key.
+   */
+  retiredMac?: string;
+  /**
+   * Re-key counter, 0 (or absent) for a bundle that was never re-keyed. Held
+   * by an untrusted server, so it is a hint and never an authorisation.
+   */
+  generation?: number;
+  /** ISO-8601 time of the last re-key. */
+  rekeyedAt?: string;
+}
+
+/** One retired keypair of a re-keyed vault. */
+export interface RetiredKey {
+  /** computeKid(publicKey) of the retired keypair. */
+  kid: string;
+  publicKey: ExportedPublicKey;
+  /** The retired vault key, wrapped under the current vault key's retired-wrap key. */
+  wrappedVaultKey: EncryptedBlob;
+  /** The retired private key, carried verbatim and still under the retired vault key. */
+  encryptedPrivateKey: EncryptedBlob;
+  /** ISO-8601 time the pair was retired. */
+  retiredAt: string;
 }
 
 /** Recovery phrase shown once at signup. */
