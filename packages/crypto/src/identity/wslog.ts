@@ -24,7 +24,7 @@ export type WsLogEntryType =
 
 /** A keyholder as the log records it. */
 export interface WsLogMemberRecord {
-  /** userRef(salt, userId). */
+  /** The member's reference in this workspace (userRef): a pseudonym issued by id. */
   uref: string;
   /** idFp of the member's identity, or null for a holder that has none yet. */
   idFp: string | null;
@@ -44,8 +44,6 @@ export interface WsLogEntry {
   epoch: number;
   /** kid of the workspace public key; the same in every entry until a rotation exists. */
   wsPubKid: string;
-  /** 32 random bytes, entry 0 only: the key of every `uref` in this log. */
-  salt?: string;
   signer: { uref: string; idPub: string };
   /** genesis (the creator), add, bind. */
   member?: WsLogMemberRecord;
@@ -158,24 +156,30 @@ function proofBytes(entry: WsLogEntry): Uint8Array {
 // ── uref, wrapHash, kp ────────────────────────────────────────────
 
 /**
- * The name a log uses for a user: base64url(HMAC-SHA-256(salt, userId)). The
- * salt is entry 0's, so the same user has a different name in every workspace.
- * It is a pseudonym: whoever knows a userId can test it.
+ * The name a log uses for a user in one workspace:
+ * base64url(HMAC-SHA-256(userKey, "uref1|" + wsId)).
+ *
+ * `userKey` is a random 32-byte secret that only the identity service holds
+ * for that user and deletes with the account. Nothing in the log lets anyone
+ * recompute a uref from a userId, so once the key is gone the entries cannot
+ * be tied back to a person by anyone who lacks the key. Clients never compute
+ * this: id hands them the uref of each member, and they check it through the
+ * identity the log binds to it (see verifyWsLog `urefs`).
  */
-export async function userRef(salt: string, userId: string): Promise<string> {
-  if (typeof salt !== "string" || !B64U_32.test(salt)) {
-    throw new Error("salt must be a base64url 32-byte value");
+export async function userRef(userKey: Uint8Array, wsId: string): Promise<string> {
+  if (!(userKey instanceof Uint8Array) || userKey.length !== 32) {
+    throw new Error("userKey must be 32 bytes");
   }
-  requireId("userId", userId);
+  requireId("wsId", wsId);
   const key = await crypto.subtle.importKey(
     "raw",
-    toBuffer(fromBase64Url(salt)),
+    toBuffer(userKey),
     { name: "HMAC", hash: "SHA-256" },
     false,
     ["sign"],
   );
   return toBase64Url(
-    new Uint8Array(await crypto.subtle.sign("HMAC", key, toBuffer(utf8(userId)))),
+    new Uint8Array(await crypto.subtle.sign("HMAC", key, toBuffer(utf8(`uref1|${wsId}`)))),
   );
 }
 
@@ -231,7 +235,7 @@ export async function safetyNumber(idFpA: string, idFpB: string): Promise<string
 // ── Shape ─────────────────────────────────────────────────────────
 
 const ENTRY_KEYS = new Set([
-  "v", "wsId", "seq", "prev", "type", "epoch", "wsPubKid", "salt", "signer",
+  "v", "wsId", "seq", "prev", "type", "epoch", "wsPubKid", "signer",
   "member", "wraps", "wrapIndexDigest", "basis", "kp", "at", "sig",
 ]);
 const TYPES = new Set<string>(["genesis", "migrated", "add", "bind", "rotate", "v2only"]);
@@ -288,27 +292,24 @@ function parseEntry(raw: unknown): WsLogEntry {
 
   // Which optional fields each type carries; anything else is refused.
   const allowed: Record<string, string[]> = {
-    genesis: ["salt", "member"],
-    migrated: ["salt", "wraps", "wrapIndexDigest", "basis"],
+    genesis: ["member"],
+    migrated: ["wraps", "wrapIndexDigest", "basis"],
     add: ["member"],
     bind: ["member", "kp"],
     v2only: [],
   };
   const required: Record<string, string[]> = {
-    genesis: ["salt", "member"],
-    migrated: ["salt", "wraps", "wrapIndexDigest", "basis"],
+    genesis: ["member"],
+    migrated: ["wraps", "wrapIndexDigest", "basis"],
     add: ["member"],
     bind: ["member"],
     v2only: [],
   };
-  const optional = ["salt", "member", "wraps", "wrapIndexDigest", "basis", "kp"];
+  const optional = ["member", "wraps", "wrapIndexDigest", "basis", "kp"];
   for (const k of optional) {
     const present = e[k] !== undefined;
     if (present && !allowed[e.type]!.includes(k)) fail("malformed", `${e.type} with ${k}`);
     if (!present && required[e.type]!.includes(k)) fail("malformed", `${e.type} without ${k}`);
-  }
-  if (e.salt !== undefined && (typeof e.salt !== "string" || !B64U_32.test(e.salt))) {
-    fail("malformed", "salt");
   }
   if (e.member !== undefined) {
     const m = parseMember(e.member, "member");
@@ -337,14 +338,6 @@ function parseEntry(raw: unknown): WsLogEntry {
 
 // ── Building entries ──────────────────────────────────────────────
 
-/** A member as callers name them: by userId, which the builder turns into a uref. */
-export interface WsLogMemberInput {
-  userId: string;
-  idFp: string | null;
-  encKid: string;
-  wrapHash: string;
-}
-
 export interface CreateWsLogEntryInput {
   wsId: string;
   /**
@@ -357,12 +350,12 @@ export interface CreateWsLogEntryInput {
   epoch?: number;
   /** Entry 0 only: kid of the workspace public key. */
   wsPubKid?: string;
-  /** Entry 0 only; defaults to 32 random bytes. */
-  salt?: string;
+  /** Your own uref in this workspace, as id issued it (the entry's signer). */
+  signerUref: string;
   /** genesis (yourself), add, bind. */
-  member?: WsLogMemberInput;
+  member?: WsLogMemberRecord;
   /** migrated. */
-  wraps?: WsLogMemberInput[];
+  wraps?: WsLogMemberRecord[];
   wrapIndexDigest?: string;
   basis?: "pinned" | "tofu";
   /** bind: the epoch's workspace MAC key; without it the bind carries no `kp`. */
@@ -387,13 +380,6 @@ export async function createWsLogEntry(
   if (seq > 0 && (input.type === "genesis" || input.type === "migrated")) {
     fail("malformed", `${input.type} after entry 0`);
   }
-  let salt: string;
-  if (first) {
-    if (input.salt !== undefined) fail("malformed", "salt after entry 0");
-    salt = first.salt!;
-  } else {
-    salt = input.salt ?? toBase64Url(crypto.getRandomValues(new Uint8Array(32)));
-  }
   const epoch = first ? first.epoch : input.epoch;
   const wsPubKid = first ? first.wsPubKid : input.wsPubKid;
   if (epoch === undefined || wsPubKid === undefined) {
@@ -402,12 +388,6 @@ export async function createWsLogEntry(
   if (first && (input.epoch !== undefined || input.wsPubKid !== undefined)) {
     fail("malformed", "epoch/wsPubKid after entry 0");
   }
-  const toRecord = async (m: WsLogMemberInput): Promise<WsLogMemberRecord> => ({
-    uref: await userRef(salt, m.userId),
-    idFp: m.idFp,
-    encKid: m.encKid,
-    wrapHash: m.wrapHash,
-  });
   const entry: WsLogEntry = {
     v: WSLOG_VERSION,
     wsId: input.wsId,
@@ -416,10 +396,9 @@ export async function createWsLogEntry(
     type: input.type,
     epoch,
     wsPubKid,
-    ...(seq === 0 ? { salt } : {}),
-    signer: { uref: await userRef(salt, identity.userId), idPub: identity.idPub },
-    ...(input.member ? { member: await toRecord(input.member) } : {}),
-    ...(input.wraps ? { wraps: await Promise.all(input.wraps.map(toRecord)) } : {}),
+    signer: { uref: input.signerUref, idPub: identity.idPub },
+    ...(input.member ? { member: { ...input.member } } : {}),
+    ...(input.wraps ? { wraps: input.wraps.map((w) => ({ ...w })) } : {}),
     ...(input.wrapIndexDigest !== undefined ? { wrapIndexDigest: input.wrapIndexDigest } : {}),
     ...(input.basis !== undefined ? { basis: input.basis } : {}),
     at: input.at ?? new Date().toISOString(),
@@ -462,10 +441,15 @@ export interface VerifyWsLogOptions {
   wsId: string;
   provider: Ed25519Provider;
   /**
-   * userIds this device can name (the members the server lists, plus any it
-   * has pins for): the only way to resolve a `uref`. Yourself is added.
+   * userId → uref, as id answers it (so the server's word, not a proof). It is
+   * how a uref is resolved to a person for `idHist`. A wrong answer cannot
+   * pass quietly: the entry binds the uref to an idFp, and a device that
+   * already trusts a different idFp for that userId gets `member_key_changed`;
+   * for a person it has no history for, the answer is first contact, settled
+   * by comparing safety numbers. A holder without a bound identity has nothing
+   * to check it against.
    */
-  users?: readonly string[];
+  urefs?: Readonly<Record<string, string>> | null;
   self?: WsLogSelf | null;
   /** This device's head pin of the workspace, if any. */
   pin?: WsLogPin | null;
@@ -517,7 +501,6 @@ export type WsLogVerification =
       head: WsLogPin;
       epoch: number;
       wsPubKid: string;
-      salt: string;
       /** A `v2only` entry exists: zkv1 is refused from here. */
       v2only: boolean;
       /** The workspace is one of your homes. */
@@ -615,14 +598,29 @@ export async function verifyWsLog(
   if (first.type !== "genesis" && first.type !== "migrated") {
     fail("bad_genesis", `entry 0 is ${first.type}`);
   }
-  const salt = first.salt;
-  if (salt === undefined) fail("malformed", "entry 0 has no salt");
+  if (isHome && first.signer.idPub !== self!.identity.idPub) fail("home_foreign_genesis");
 
   const urefToUser = new Map<string, string>();
-  const names = new Set<string>([...(opts.users ?? []), ...hist.keys()]);
-  if (self) names.add(self.identity.userId);
-  for (const u of names) urefToUser.set(await userRef(salt, u), u);
-  const selfUref = self ? await userRef(salt, self.identity.userId) : null;
+  for (const [userId, uref] of Object.entries(opts.urefs ?? {})) {
+    if (typeof uref !== "string" || !B64U_32.test(uref) || urefToUser.has(uref)) {
+      fail("malformed", "urefs");
+    }
+    urefToUser.set(uref, userId);
+  }
+  // Your own uref: every entry you signed must carry the same one, and it must
+  // be the one id gave you, if it gave one.
+  let selfUref: string | null = self ? (opts.urefs?.[self.identity.userId] ?? null) : null;
+  if (self) {
+    const own = new Set(
+      entries.filter((e) => e.signer.idPub === self.identity.idPub).map((e) => e.signer.uref),
+    );
+    if (own.size > 1) fail("signer_mismatch", "one identity under several urefs");
+    const [signed] = own;
+    if (signed !== undefined) {
+      if (selfUref !== null && selfUref !== signed) fail("signer_mismatch", "own uref");
+      selfUref = signed;
+    }
+  }
 
   const userOf = (uref: string): string | null => urefToUser.get(uref) ?? null;
   const trustedAt = (userId: string | null, seq: number): string | undefined => {
@@ -665,7 +663,7 @@ export async function verifyWsLog(
     const ok = await provider.verify(fromBase64Url(e.signer.idPub), signingBytes(e), fromBase64Url(e.sig));
     if (!ok) fail("bad_signature", `seq ${i}`);
     const signerFp = await identityFingerprint(e.signer.idPub);
-    if (self) {
+    if (self && selfUref !== null) {
       const mine = e.signer.idPub === self.identity.idPub;
       if (mine !== (e.signer.uref === selfUref)) fail("signer_mismatch", `seq ${i}`);
     }
@@ -674,7 +672,6 @@ export async function verifyWsLog(
 
     // Home: entry 0 is yours, and nobody else is ever named.
     if (isHome) {
-      if (i === 0 && e.signer.idPub !== self!.identity.idPub) fail("home_foreign_genesis");
       const named = [e.member?.uref, ...(e.wraps ?? []).map((w) => w.uref)];
       if (named.some((u) => u !== undefined && u !== selfUref)) fail("home_ws_second_keyholder", `seq ${i}`);
       if (e.type === "add") fail("home_ws_second_keyholder", `add at ${i}`);
@@ -789,7 +786,6 @@ export async function verifyWsLog(
     head: { seq: headSeq, headHash: hashes[headSeq]! },
     epoch: first.epoch,
     wsPubKid: first.wsPubKid,
-    salt,
     v2only,
     isHome,
     members,

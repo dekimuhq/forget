@@ -60,7 +60,6 @@ export type {
   WsLogEntry,
   WsLogEntryType,
   WsLogMemberRecord,
-  WsLogMemberInput,
   WsLogErrorCode,
   WsLogSelf,
   WsLogPin,

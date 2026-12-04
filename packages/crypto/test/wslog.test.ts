@@ -28,7 +28,7 @@ import {
 import type {
   IdentityKey,
   WsLogEntry,
-  WsLogMemberInput,
+  CreateWsLogEntryInput,
   VerifyWsLogOptions,
   WsLogVerification,
 } from "../src/identity/index.js";
@@ -37,6 +37,41 @@ import { toBase64Url } from "../src/vault/encoding.js";
 const provider = webCryptoEd25519;
 const enc = (s: string): Uint8Array => new TextEncoder().encode(s);
 const kidOf = (s: string): string => s.padEnd(22, "_").slice(0, 22);
+
+/** What the tests give id's role: a per-user secret, and urefs derived from it per workspace. */
+const USERS = ["u_alice", "u_bob", "u_carol", "u_srv"];
+const WSIDS = ["ws_team", "ws_a", "ws_b", "ws_A", "ws_B", "ws_home", "ws_x", "ws_other"];
+const userKey = (userId: string): Uint8Array =>
+  new Uint8Array(32).fill(([...userId].reduce((a, c) => a + c.charCodeAt(0), 0) % 250) + 1);
+const urefOf = (userId: string, wsId: string): Promise<string> => userRef(userKey(userId), wsId);
+const urefMaps: Record<string, Record<string, string>> = {};
+
+interface MemberIn {
+  userId: string;
+  idFp: string | null;
+  encKid: string;
+  wrapHash: string;
+}
+type MkInput = Omit<CreateWsLogEntryInput, "member" | "wraps" | "signerUref"> & {
+  member?: MemberIn;
+  wraps?: MemberIn[];
+};
+/** createWsLogEntry with userIds turned into the urefs id would have issued. */
+async function mk(by: IdentityKey, input: MkInput): Promise<WsLogEntry> {
+  const rec = async (m: MemberIn) => ({
+    uref: await urefOf(m.userId, input.wsId),
+    idFp: m.idFp,
+    encKid: m.encKid,
+    wrapHash: m.wrapHash,
+  });
+  const { member, wraps, ...rest } = input;
+  return createWsLogEntry(by, {
+    ...rest,
+    signerUref: await urefOf(by.userId, input.wsId),
+    ...(member ? { member: await rec(member) } : {}),
+    ...(wraps ? { wraps: await Promise.all(wraps.map(rec)) } : {}),
+  });
+}
 
 async function identityFor(userId: string, seedByte: number): Promise<IdentityKey> {
   const k = await crypto.subtle.importKey(
@@ -105,6 +140,10 @@ describe("workspace key log", () => {
     const fakeP8 = await exportPrivateKeyPkcs8(fake.privateKey);
     wsMac = (wsId) => deriveWorkspaceMacKey(realP8, wsId, wsKid);
     srvMac = (wsId) => deriveWorkspaceMacKey(fakeP8, wsId, srvKid);
+    for (const w of WSIDS) {
+      urefMaps[w] = {};
+      for (const u of USERS) urefMaps[w]![u] = await urefOf(u, w);
+    }
   }, 60_000);
 
   const member = async (
@@ -112,7 +151,7 @@ describe("workspace key log", () => {
     userId: string,
     encKid: string,
     n: number,
-  ): Promise<WsLogMemberInput> => ({
+  ): Promise<MemberIn> => ({
     userId,
     idFp: id ? id.idFp : null,
     encKid,
@@ -121,7 +160,7 @@ describe("workspace key log", () => {
 
   async function genesis(wsId: string, by: IdentityKey, encKid: string): Promise<WsLogEntry[]> {
     return [
-      await createWsLogEntry(by, {
+      await mk(by, {
         wsId, log: [], type: "genesis", epoch: 1, wsPubKid: wsKid,
         member: await member(by, by.userId, encKid, 1),
       }),
@@ -133,12 +172,12 @@ describe("workspace key log", () => {
     by: IdentityKey,
     rest: Partial<Parameters<typeof createWsLogEntry>[1]> & { type: "add" | "bind" | "v2only" },
   ): Promise<WsLogEntry[]> {
-    return [...log, await createWsLogEntry(by, { wsId, log, ...rest })];
+    return [...log, await mk(by, { wsId, log, ...rest })];
   }
   const opts = (wsId: string, extra: Partial<VerifyWsLogOptions> = {}): VerifyWsLogOptions => ({
     wsId,
     provider,
-    users: ["u_alice", "u_bob", "u_carol", "u_srv"],
+    urefs: urefMaps[wsId] ?? null,
     ...extra,
   });
   const verified = (v: WsLogVerification) => {
@@ -178,12 +217,57 @@ describe("workspace key log", () => {
     expect(v.members[0]!.status).toBe("pinned");
   });
 
-  it("uref is per workspace salt and stable for one", async () => {
+  it("uref: per workspace, stable for one, and nothing in the log can recompute it from a userId", async () => {
     const a = await genesis("ws_a", alice, KA);
     const b = await genesis("ws_b", alice, KA);
+    const again = await genesis("ws_a", alice, KA);
     expect(a[0]!.signer.uref).not.toBe(b[0]!.signer.uref);
-    expect(a[0]!.signer.uref).toBe(await userRef(a[0]!.salt!, "u_alice"));
-    expect(a[0]!.signer.uref).not.toContain("alice");
+    expect(a[0]!.signer.uref).toBe(again[0]!.signer.uref);
+    expect(a[0]!.signer.uref).toBe(await urefOf("u_alice", "ws_a"));
+    // Without the per-user key the userId is no use: no salt, no userId anywhere in the entry.
+    const text = JSON.stringify(a);
+    expect(text).not.toContain("u_alice");
+    expect(text).not.toContain("salt");
+    // Another user key gives another uref: the key is the whole secret.
+    expect(await userRef(new Uint8Array(32).fill(9), "ws_a")).not.toBe(a[0]!.signer.uref);
+    await expect(userRef(new Uint8Array(16), "ws_a")).rejects.toThrow();
+  });
+
+  it("the entry schema is strict: no email, no salt, no userId field is accepted", async () => {
+    const wsId = "ws_team";
+    const log = await genesis(wsId, alice, KA);
+    for (const extra of [{ email: "a@example.com" }, { salt: "A".repeat(43) }, { userId: "u_alice" }]) {
+      await expectWsError(verifyWsLog([{ ...log[0]!, ...extra }], opts(wsId)), "malformed");
+    }
+    await expectWsError(
+      verifyWsLog([{ ...log[0]!, member: { ...log[0]!.member!, email: "a@example.com" } }], opts(wsId)),
+      "malformed",
+    );
+    await expectWsError(
+      verifyWsLog([{ ...log[0]!, signer: { ...log[0]!.signer, userId: "u_alice" } }], opts(wsId)),
+      "malformed",
+    );
+  });
+
+  it("a lying uref→userId answer is caught through the idFp this device already trusts", async () => {
+    const wsId = "ws_team";
+    let log = await genesis(wsId, alice, KA);
+    log = await append(wsId, log, alice, { type: "add", member: await member(carol, "u_carol", KC, 3) });
+    const lie = { ...urefMaps[wsId]!, u_bob: urefMaps[wsId]!.u_carol! };
+    delete (lie as Record<string, string>).u_carol;
+    const err = await expectWsError(
+      verifyWsLog(log, opts(wsId, { urefs: lie, idHist: { u_bob: [{ idFp: bob.idFp, fromSeq: 0 }] } })),
+      "member_key_changed",
+    );
+    expect(err.detail.userId).toBe("u_bob");
+    // The same answer for someone this device has no history for is only first contact.
+    const v = verified(await verifyWsLog(log, opts(wsId, { urefs: lie })));
+    expect(v.members.find((m) => m.userId === "u_bob")!.status).toBe("first_contact");
+    // Two users sharing one uref is refused outright.
+    await expectWsError(
+      verifyWsLog(log, opts(wsId, { urefs: { u_alice: lie.u_bob!, u_bob: lie.u_bob! } })),
+      "malformed",
+    );
   });
 
   it("no log and no requirement for one is 'absent'", async () => {
@@ -234,13 +318,13 @@ describe("workspace key log", () => {
     const wsId = "ws_team";
     let log = await genesis(wsId, alice, KA);
     // Carol never joined.
-    const stranger = await createWsLogEntry(carol, {
+    const stranger = await mk(carol, {
       wsId, log, type: "add", member: await member(null, "u_srv", KS, 9),
     });
     await expectWsError(verifyWsLog([...log, stranger], opts(wsId)), "signer_not_keyholder");
     // Bob joined as a v1 holder: no identity, so he cannot sign yet.
     log = await append(wsId, log, alice, { type: "add", member: await member(null, "u_bob", KB, 2) });
-    const early = await createWsLogEntry(bob, {
+    const early = await mk(bob, {
       wsId, log, type: "add", member: await member(null, "u_carol", KC, 3),
     });
     await expectWsError(verifyWsLog([...log, early], opts(wsId)), "signer_not_keyholder");
@@ -256,19 +340,24 @@ describe("workspace key log", () => {
     await expectWsError(verifyWsLog(other, opts(wsId)), "member_key_changed");
   });
 
-  it("signer_mismatch: an entry using your uref with another key, or your key with another uref", async () => {
+  it("signer_mismatch: your uref on another key's entry, or one key under two urefs", async () => {
     const wsId = "ws_team";
-    const log = await genesis(wsId, alice, KA);
+    let log = await genesis(wsId, alice, KA);
+    log = await append(wsId, log, alice, { type: "add", member: await member(bob, "u_bob", KB, 2) });
     const selfBob = { identity: bob, homes: [] };
-    // Bob verifies a log whose entry 0 claims bob's uref but is signed by alice's key.
-    const salt = log[0]!.salt!;
-    const bobRef = await userRef(salt, "u_bob");
+    // id told bob his uref; alice's entry claims it with alice's key.
     const liar = await forge(alice, {
-      ...strip(log[0]!),
-      signer: { uref: bobRef, idPub: alice.idPub },
-      member: { uref: bobRef, idFp: alice.idFp, encKid: KA, wrapHash: await wh(1) },
+      ...strip(log[1]!),
+      signer: { uref: urefMaps[wsId]!.u_bob!, idPub: alice.idPub },
     });
-    await expectWsError(verifyWsLog([liar], opts(wsId, { self: selfBob })), "signer_mismatch");
+    await expectWsError(verifyWsLog([log[0]!, liar], opts(wsId, { self: selfBob })), "signer_mismatch");
+    // Bob signs one entry under his uref and one under another uref.
+    const b1 = await append(wsId, log, bob, { type: "add", member: await member(null, "u_carol", KC, 3) });
+    const b2 = await forge(bob, {
+      ...strip(await mk(bob, { wsId, log: b1, type: "v2only" })),
+      signer: { uref: urefMaps[wsId]!.u_srv!, idPub: bob.idPub },
+    });
+    await expectWsError(verifyWsLog([...b1, b2], opts(wsId, { self: selfBob })), "signer_mismatch");
   });
 
   it("pin: a shorter log is a rollback, another entry at the pinned seq is a fork", async () => {
@@ -281,7 +370,7 @@ describe("workspace key log", () => {
     await expectWsError(verifyWsLog(null, opts(wsId, { pin })), "log_rollback");
     const branch = [
       log[0]!,
-      await createWsLogEntry(alice, {
+      await mk(alice, {
         wsId, log: [log[0]!], type: "add", member: await member(null, "u_carol", KC, 3),
       }),
     ];
@@ -298,9 +387,9 @@ describe("workspace key log", () => {
     wsId: string,
     log: WsLogEntry[],
     by: IdentityKey,
-    m: WsLogMemberInput,
+    m: MemberIn,
   ): Promise<WsLogEntry[]> {
-    const bare = await createWsLogEntry(by, { wsId, log, type: "bind", member: m });
+    const bare = await mk(by, { wsId, log, type: "bind", member: m });
     const kp = await bindProof(await srvMac(wsId), bare);
     return [...log, await forge(by, { ...strip(bare), kp })];
   }
@@ -346,7 +435,7 @@ describe("workspace key log", () => {
     expect(bobM.status).toBe("unproven");
     expect(bobM.idFp).toBeNull();
     // Not a keyholder: his signature on the next entry is refused.
-    const next = await createWsLogEntry(bob, {
+    const next = await mk(bob, {
       wsId, log: bound, type: "add", member: await member(null, "u_carol", KC, 3),
     });
     await expectWsError(verifyWsLog([...bound, next], opts(wsId, { mac: await wsMac(wsId) })), "signer_not_keyholder");
@@ -472,14 +561,11 @@ describe("workspace key log", () => {
 
   it("foreign_signed_migrated_listing_self_on_home_refused", async () => {
     const wsId = "ws_home";
-    const aliceRef = (salt: string) => userRef(salt, "u_alice");
-    const salt = toBase64Url(new Uint8Array(32).fill(7));
-    const migrated = await createWsLogEntry(srv, {
-      wsId, log: [], type: "migrated", epoch: 1, wsPubKid: wsKid, salt,
+    const migrated = await mk(srv, {
+      wsId, log: [], type: "migrated", epoch: 1, wsPubKid: wsKid,
       wraps: [await member(alice, "u_alice", KA, 1), await member(srv, "u_srv", KS, 5)],
       wrapIndexDigest: "D".repeat(43), basis: "tofu",
     });
-    void aliceRef;
     await expectWsError(verifyWsLog([migrated], opts(wsId, { self: await homeSelf(wsId) })), "home_foreign_genesis");
     // Control: the same log on a workspace that is not a home verifies.
     verified(await verifyWsLog([migrated], opts(wsId, { self: { identity: alice, homes: [] } })));
@@ -497,14 +583,14 @@ describe("workspace key log", () => {
     // Control: a team workspace takes the same add.
     verified(await verifyWsLog(log, opts(wsId, { self: { identity: alice, homes: [] } })));
     // A migrated listing a second holder is refused on a home.
-    const migrated = await createWsLogEntry(alice, {
+    const migrated = await mk(alice, {
       wsId, log: [], type: "migrated", epoch: 1, wsPubKid: wsKid,
       wraps: [await member(alice, "u_alice", KA, 1), await member(null, "u_bob", KB, 2)],
       wrapIndexDigest: "D".repeat(43), basis: "pinned",
     });
     await expectWsError(verifyWsLog([migrated], opts(wsId, { self: await homeSelf(wsId) })), "home_ws_second_keyholder");
     // A home that lists only you, migrated, is fine.
-    const solo = await createWsLogEntry(alice, {
+    const solo = await mk(alice, {
       wsId, log: [], type: "migrated", epoch: 1, wsPubKid: wsKid,
       wraps: [await member(alice, "u_alice", KA, 1)], wrapIndexDigest: "D".repeat(43), basis: "pinned",
     });
