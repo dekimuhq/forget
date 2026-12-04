@@ -23,6 +23,7 @@ export {
   createIdStatement,
   signSuccession,
   verifyIdentity,
+  verifyMemberStatement,
   IdentityKeyError,
   ID_INFO,
   ID_STMT_VERSION,
@@ -37,6 +38,38 @@ export type {
   VerifyIdentityOptions,
   IdentityVerification,
   IdentityPin,
+  MemberIdentityPin,
+  MemberIdentityChange,
+  MemberStatementVerification,
+  VerifyMemberStatementOptions,
 } from "./identity.js";
+
+export {
+  verifyWsLog,
+  createWsLogEntry,
+  wsLogEntryHash,
+  userRef,
+  wrapHash,
+  bindProof,
+  safetyNumber,
+  WsLogError,
+  WSLOG_VERSION,
+  WSLOG_MAX,
+} from "./wslog.js";
+export type {
+  WsLogEntry,
+  WsLogEntryType,
+  WsLogMemberRecord,
+  WsLogMemberInput,
+  WsLogErrorCode,
+  WsLogSelf,
+  WsLogPin,
+  IdHistoryItem,
+  VerifyWsLogOptions,
+  WsMemberStatus,
+  WsLogMember,
+  WsLogVerification,
+  CreateWsLogEntryInput,
+} from "./wslog.js";
 
 export { jcs } from "./jcs.js";
