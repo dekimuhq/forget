@@ -1,5 +1,12 @@
 # @dekimuhq/crypto
 
+## 1.10.0
+
+### Minor Changes
+
+- 0b3df3e: vault: add `wrapWithPrf` / `unwrapWithPrf` / `derivePrfKek`, a pure WebAuthn-PRF key-wrap helper (HKDF-SHA-256 to a non-extractable AES-256-GCM key, AAD bound to user, credential and vault identity). No storage, network or WebAuthn calls.
+- b537b81: vault: add `rekeyVault` / `openRetired` for re-keying a vault after a leaked recovery phrase. The bundle gains optional `retired[]`, `retiredMac`, `generation` and `rekeyedAt`; retired vault keys are wrapped under an HKDF-separated key, and the keyring is authenticated with an HMAC over its RFC 8785 canonical JSON. Existing unlock and password functions are unchanged.
+
 ## 1.9.0
 
 ### Minor Changes
