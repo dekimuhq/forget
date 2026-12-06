@@ -80,6 +80,9 @@ describe("enc:v2", () => {
   it("never passes plaintext or a blanked field through", () => {
     expect(codeOf(() => decryptFieldV2("ES-B12345678", key, ctx))).toBe("not_encrypted");
     expect(codeOf(() => decryptFieldV2("", key, ctx))).toBe("not_encrypted");
+    for (const value of [undefined, null, 42, {}]) {
+      expect(codeOf(() => decryptFieldV2(value as unknown as string, key, ctx))).toBe("not_encrypted");
+    }
   });
 
   it("seals the empty string, so blanking is distinguishable from clearing", () => {

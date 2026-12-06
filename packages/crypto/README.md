@@ -51,7 +51,7 @@ const pt = decryptFieldV2(ct, key, context); // throws FieldDecryptError on any 
 
 - Build the context from what you asked the store for, never from data read back with the value.
 - `decryptFieldV2` never returns `""` for a failure and never passes plaintext through. Codes: `not_encrypted`, `v1_refused`, `unreadable`.
-- To migrate, pass `{ acceptV1: true }`, re-write every value as v2, then remove the option.
+- To migrate, pass `{ acceptV1: true }`, re-write every value as v2, then remove the option. `acceptV1` accepts `enc:v1:` values only: v1 stores an empty field as `""`, and a store may still hold unencrypted values from before, so handle `""` yourself and encrypt the rest before you switch readers.
 - v2 does not detect an older value of the same field being put back.
 - Upgrade every reader before the first v2 write. Versions before this one treat a v2 value as plaintext.
 

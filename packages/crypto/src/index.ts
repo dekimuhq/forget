@@ -134,6 +134,8 @@ export function decryptFieldV2(
   options: { acceptV1?: boolean } = {},
 ): string {
   const aad = fieldAad(context);
+  // Stores can hand back a number, an object or nothing at all.
+  if (typeof value !== "string") throw new FieldDecryptError("not_encrypted");
   const v2 = value.startsWith(PREFIX_V2);
   if (!v2) {
     if (!value.startsWith(PREFIX)) throw new FieldDecryptError("not_encrypted");
