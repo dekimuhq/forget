@@ -719,6 +719,8 @@ interface Holder extends WsLogMemberRecord {
   removed: boolean;
   /** False when idFp rests on a bind this verifier could not check. */
   proven: boolean;
+  /** `claimedIdFp` came from a bind that carried a well-formed `kp` (so a verifier with the key could judge it). */
+  claimKp: boolean;
   wrapEpoch: number;
   wrapKeyring: number[];
 }
@@ -731,7 +733,7 @@ function holderOf(
   proven = true,
 ): Holder {
   return {
-    ...rec, claimedIdFp: null, sinceSeq, held: false, removed: false, proven,
+    ...rec, claimedIdFp: null, sinceSeq, held: false, removed: false, proven, claimKp: false,
     wrapEpoch, wrapKeyring: [...wrapKeyring],
   };
 }
@@ -785,6 +787,10 @@ function checkHistory(
  * `idFpProven: false`, and keeps signing rights. The MAC key is
  * selected by epoch: `mac` (generation 1, from the private key) while the
  * current epoch has no `wskCommit`, `macV2` (from `wsk`) once it has one.
+ * A bind with no `kp` is a claim in every verifier, whatever keys it holds. Residual
+ * (M-class): someone holding a keyholder's signing key could attach a garbage `kp` to a
+ * bind; a verifier with no key for that epoch cannot tell it from a real one and records
+ * the identity unproven, where a verifier with the key refuses it.
  * One identity is never bound under two urefs (`idfp_reused`).
  *
  * Member keys: any entry that would change a member's bound idFp, or name an
@@ -825,8 +831,15 @@ function checkHistory(
  *   applied state or by the pending identity, never by the replaced one; `head`
  *   is the last applied entry and `servedHead` the last entry served.
  *
+ * A pending result is also checked as if every pending identity had been accepted: a
+ * log that would then fail throws that error instead of raising a prompt.
+ *
+ * Re-adding a member after a rotate dropped them is a legitimate re-invite as far as the
+ * log can tell; who may do it is a role rule the commit route enforces.
+ *
  * Rollback and forks: with `pin`, a log shorter than `pin.seq` is
- * `log_rollback` and a different entry at `pin.seq` is `log_fork`.
+ * `log_rollback` and a different entry at `pin.seq` is `log_fork`. Pins are applied-head
+ * pins (`head`): a pin beyond the last applied entry is `log_rollback` too.
  *
  * Homes (your own workspace): entry 0 must be signed by you (or by an identity
  * in `self.leakedPredecessors`), whether genesis or migrated, the log must
@@ -837,6 +850,24 @@ function checkHistory(
 export async function verifyWsLog(
   log: unknown,
   opts: VerifyWsLogOptions,
+): Promise<WsLogVerification> {
+  const first = await verifyCore(log, opts, new Set());
+  if (first.state !== "verified" || first.pending === null) return first;
+  // Never prompt for an identity after whose acceptance the log would fail: run again as if the
+  // device had accepted each pending identity, and let a hostile-log error surface now.
+  const assume = new Set<string>();
+  let next: WsLogVerification = first;
+  for (let n = 0; n < 16 && next.state === "verified" && next.pending !== null; n++) {
+    assume.add(`${next.pending.uref}|${next.pending.idFp}`);
+    next = await verifyCore(log, opts, assume);
+  }
+  return first;
+}
+
+async function verifyCore(
+  log: unknown,
+  opts: VerifyWsLogOptions,
+  assumeAccepted: ReadonlySet<string>,
 ): Promise<WsLogVerification> {
   const { wsId, provider, self, pin, mac } = opts;
   requireId("wsId", wsId);
@@ -984,17 +1015,24 @@ export async function verifyWsLog(
     if (!wrapped.has(e.signer.uref)) fail(bad, "signer holds no new wrap");
     for (const w of wraps) {
       const h = byUref.get(w.uref);
-      const selfCounter = w.uref === e.signer.uref && h?.held === true && e.type === "rotate";
+      // A held-back signer reaches here only through a rotate (any other type is refused earlier)
+      // and is the one held member that may hold a new wrap: a counter-rotation.
+      const selfCounter = w.uref === e.signer.uref && h?.held === true;
       if (!h || h.removed || (h.held && !selfCounter)) {
         fail("wraps_non_keyholder", `seq ${e.seq}`, { seq: e.seq, uref: w.uref });
       }
       // An identity is only ever changed through add/bind, or by the signer's own
       // leaked-phrase succession (checked by the caller): the wrap set restates it.
       const expected = w.uref === e.signer.uref ? signerFp : h.idFp;
+      // Another member's encryption key is never changed by a rotation (that goes through an add).
+      if (w.uref !== e.signer.uref && w.encKid !== h.encKid) {
+        fail(bad, "wrap names another encryption key", { seq: e.seq, uref: w.uref });
+      }
       let ok = proven.get(w.uref) ?? h.proven;
       if (w.idFp !== expected) {
-        // An unproven claim a rotate restates: the signer vouches for it, but it stays unproven.
-        if (h.claimedIdFp !== null && h.claimedIdFp === w.idFp && !macNow()) {
+        // A claim from a bind whose kp this verifier cannot check, restated by a rotate: the signer
+        // vouches for it, but it stays unproven. A bind with no kp never gets here.
+        if (h.claimedIdFp !== null && h.claimedIdFp === w.idFp && h.claimKp && !macNow()) {
           if (e.type !== "rotate") fail("bind_unverifiable", `seq ${e.seq}`, { seq: e.seq, uref: w.uref });
           ok = false;
         } else {
@@ -1114,7 +1152,9 @@ export async function verifyWsLog(
       if (holder?.held && e.type !== "rotate") fail("signer_not_keyholder", `seq ${i} (held back)`);
       if (!holder || holder.idFp !== signerFp) {
         // A bind this verifier cannot check is not hostile by itself: say so.
-        if (holder && !macNow() && holder.claimedIdFp === signerFp) fail("bind_unverifiable", `seq ${i}`);
+        if (holder && !macNow() && holder.claimKp && holder.claimedIdFp === signerFp) {
+          fail("bind_unverifiable", `seq ${i}`);
+        }
         const ownSucc = !!self && signerFp === self.identity.idFp && holder?.idFp != null && selfPreds.has(holder.idFp);
         const named = holder?.idFp != null && leakedFrom.get(signerFp) === holder.idFp;
         if (e.type === "rotate" && holder && holder.idFp !== null && (ownSucc || named)) {
@@ -1122,7 +1162,9 @@ export async function verifyWsLog(
           // Every content check runs before a prompt can be raised: an invalid rotate is refused.
           if (!ownSucc) {
             validateRotate(e, i, signerFp, succeedsFp);
-            becomesPending = trustedAt(userOf(e.signer.uref), i) !== signerFp;
+            becomesPending =
+              trustedAt(userOf(e.signer.uref), i) !== signerFp &&
+              !assumeAccepted.has(`${e.signer.uref}|${signerFp}`);
           }
           if (becomesPending) {
             pending = {
@@ -1216,13 +1258,16 @@ export async function verifyWsLog(
           if (proven) {
             claimFp(m.uref, newFp, i);
             state.set(m.uref, { ...prior, idFp: newFp, claimedIdFp: newFp, sinceSeq, proven: true });
-          } else if (key === null && cur.epoch < lastEpoch && (prior.idFp === null || prior.idFp === newFp)) {
+          } else if (
+            key === null && e.kp !== undefined && cur.epoch < lastEpoch &&
+            (prior.idFp === null || prior.idFp === newFp)
+          ) {
             // The epoch is retired and this verifier holds no key for it: the proof cannot be
             // checked, so the identity is recorded, unproven, rather than blocking an honest log.
             claimFp(m.uref, newFp, i);
             state.set(m.uref, { ...prior, idFp: newFp, claimedIdFp: newFp, sinceSeq, proven: false });
           } else if (prior.idFp === null) {
-            state.set(m.uref, { ...prior, claimedIdFp: newFp, sinceSeq });
+            state.set(m.uref, { ...prior, claimedIdFp: newFp, sinceSeq, claimKp: e.kp !== undefined });
           }
           break;
         }
@@ -1295,6 +1340,9 @@ export async function verifyWsLog(
   const headSeq = entries.length - 1;
   if (pin != null) {
     if (headSeq < pin.seq) fail("log_rollback", `head ${headSeq} < pinned ${pin.seq}`);
+    // Pins are applied-head pins: one that points past what this verifier could apply
+    // (a pending zone, or a succession it can no longer resolve) is not honoured.
+    if (appliedSeq < pin.seq) fail("log_rollback", `applied head ${appliedSeq} < pinned ${pin.seq}`);
     if (hashes[pin.seq] !== pin.headHash) fail("log_fork", `seq ${pin.seq}`);
   }
 

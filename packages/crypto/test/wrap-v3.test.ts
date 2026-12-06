@@ -166,6 +166,24 @@ describe("wrap v3 codec", () => {
 });
 
 describe("rotateWorkspaceWrap caps", () => {
+  let nextPriv: string;
+  let nextKid: string;
+  let small: string;
+
+  beforeAll(async () => {
+    const [a, b] = await Promise.all([
+      generateKeypair(),
+      crypto.subtle.generateKey(
+        { name: "RSA-OAEP", modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: "SHA-256" },
+        true,
+        ["encrypt", "decrypt"],
+      ),
+    ]);
+    nextPriv = await exportPrivateKeyPkcs8(a.privateKey);
+    nextKid = await computeKidForKey(a.publicKey);
+    small = await exportPrivateKeyPkcs8(b.privateKey);
+  }, 60_000);
+
   const entry = (epoch: number, priv: boolean, wsk = true): WorkspaceKeyringEntry => ({
     epoch,
     kid: kidLike(epoch + 1),
@@ -177,76 +195,89 @@ describe("rotateWorkspaceWrap caps", () => {
     cur: { epoch: n, priv: "PRIVCUR", kid: kidLike(100), wsk: wskOf(n) },
     keyring: Array.from({ length: n }, (_, k) => entry(n - 1 - k, withPriv(n - 1 - k))),
   });
-  const next = (n: number) => ({ epoch: n, priv: "NEXT", wsk: wskOf(77) });
+  const next = (n: number) => ({ epoch: n, priv: nextPriv, wsk: wskOf(77) });
   const privCount = (w: { keyring: readonly WorkspaceKeyringEntry[] }): number =>
     w.keyring.filter((k) => k.priv !== undefined).length;
+  const code = (c: string) => expect.objectContaining({ code: c });
 
-  it("the old cur becomes the newest keyring entry with its priv", () => {
-    const out = rotateWorkspaceWrap(wrapAt(2, () => false), next(3));
-    expect(out.cur).toEqual({ epoch: 3, priv: "NEXT", wsk: wskOf(77) });
+  it("the old cur becomes the newest keyring entry with its priv", async () => {
+    const out = await rotateWorkspaceWrap(wrapAt(2, () => false), next(3));
+    expect(out.cur).toEqual({ epoch: 3, priv: nextPriv, wsk: wskOf(77) });
     expect(out.keyring.map((k) => k.epoch)).toEqual([2, 1, 0]);
     expect(out.keyring[0]).toMatchObject({ epoch: 2, kid: kidLike(100), priv: "PRIVCUR" });
     expect(out.keyring[0]!.wsk).toEqual(wskOf(2));
   });
 
-  it("is gapless: only the next epoch", () => {
-    expect(() => rotateWorkspaceWrap(wrapAt(2, () => false), next(4))).toThrowError(WrapCapError);
-    expect(() => rotateWorkspaceWrap(wrapAt(2, () => false), next(2))).toThrowError(WrapCapError);
+  it("is gapless: only the next epoch", async () => {
+    await expect(rotateWorkspaceWrap(wrapAt(2, () => false), next(4))).rejects.toThrowError(WrapCapError);
+    await expect(rotateWorkspaceWrap(wrapAt(2, () => false), next(2))).rejects.toThrowError(WrapCapError);
   });
 
-  it("at the soft cap an ordinary rotation is refused, one that clears a removal goes through", () => {
+  it("the new private key must be 4096-bit RSA and a kid no earlier epoch used", async () => {
+    await expect(rotateWorkspaceWrap(wrapAt(2, () => false), { ...next(3), priv: small })).rejects.toBeInstanceOf(
+      VaultKeyMismatchError,
+    );
+    const reusedCur = wrapAt(2, () => false);
+    reusedCur.cur.kid = nextKid;
+    await expect(rotateWorkspaceWrap(reusedCur, next(3))).rejects.toThrow(code("kid_reuse"));
+    const reusedKeyring = wrapAt(2, () => false);
+    reusedKeyring.keyring[1] = { ...reusedKeyring.keyring[1]!, kid: nextKid };
+    await expect(rotateWorkspaceWrap(reusedKeyring, next(3))).rejects.toThrow(code("kid_reuse"));
+    // Control: a fresh key passes.
+    await expect(rotateWorkspaceWrap(wrapAt(2, () => false), next(3))).resolves.toBeTruthy();
+  });
+
+  it("at the soft cap an ordinary rotation is refused, one that clears a removal goes through", async () => {
     // 7 priv entries + the old cur = 8 after the rotation: fits.
-    expect(privCount(rotateWorkspaceWrap(wrapAt(7, () => true), next(8)))).toBe(8);
+    expect(privCount(await rotateWorkspaceWrap(wrapAt(7, () => true), next(8)))).toBe(8);
     // 8 + the old cur = 9: over.
     const w = wrapAt(8, () => true);
-    expect(() => rotateWorkspaceWrap(w, next(9))).toThrow(expect.objectContaining({ code: "soft_cap" }));
-    const ok = rotateWorkspaceWrap(w, next(9), { clearsRotationDue: true });
+    await expect(rotateWorkspaceWrap(w, next(9))).rejects.toThrow(code("soft_cap"));
+    const ok = await rotateWorkspaceWrap(w, next(9), { clearsRotationDue: true });
     expect(privCount(ok)).toBe(WRAP_PRIV_SOFT_CAP + 1);
   });
 
-  it("drops priv only from the epochs the caller names, and only where a wsk stays", () => {
+  it("drops priv only from the epochs the caller names, and only where a wsk stays", async () => {
     const w = wrapAt(8, () => true);
     // Nothing is dropped on its own: without a list the soft cap refuses.
-    expect(() => rotateWorkspaceWrap(w, next(9))).toThrow(expect.objectContaining({ code: "soft_cap" }));
-    const out = rotateWorkspaceWrap(w, next(9), { dropPrivEpochs: [0] });
+    await expect(rotateWorkspaceWrap(w, next(9))).rejects.toThrow(code("soft_cap"));
+    const out = await rotateWorkspaceWrap(w, next(9), { dropPrivEpochs: [0] });
     expect(privCount(out)).toBe(WRAP_PRIV_SOFT_CAP);
     expect(out.keyring.find((k) => k.epoch === 0)!.priv).toBeUndefined();
     expect(out.keyring.find((k) => k.epoch === 3)!.priv).toBe("PRIV3");
     // Its wsk stays: that is all a member blob needs.
     expect(out.keyring.find((k) => k.epoch === 0)!.wsk).toEqual(wskOf(0));
     // The demoted current epoch may be named too.
-    expect(rotateWorkspaceWrap(w, next(9), { dropPrivEpochs: [8] }).keyring[0]!.priv).toBeUndefined();
+    expect((await rotateWorkspaceWrap(w, next(9), { dropPrivEpochs: [8] })).keyring[0]!.priv).toBeUndefined();
     // Not droppable: an unknown epoch, the new current epoch, one already without priv.
     for (const bad of [42, 9]) {
-      expect(() => rotateWorkspaceWrap(w, next(9), { dropPrivEpochs: [bad] })).toThrow(expect.objectContaining({ code: "bad_drop" }));
+      await expect(rotateWorkspaceWrap(w, next(9), { dropPrivEpochs: [bad] })).rejects.toThrow(code("bad_drop"));
     }
-    expect(() => rotateWorkspaceWrap(wrapAt(8, (e) => e !== 2), next(9), { dropPrivEpochs: [2] })).toThrow(
-      expect.objectContaining({ code: "bad_drop" }),
+    await expect(rotateWorkspaceWrap(wrapAt(8, (e) => e !== 2), next(9), { dropPrivEpochs: [2] })).rejects.toThrow(
+      code("bad_drop"),
     );
   });
 
-  it("a generation-1 entry (priv, no wsk) never loses its priv", () => {
+  it("a generation-1 entry (priv, no wsk) never loses its priv", async () => {
     const w = wrapAt(8, () => true);
     w.keyring[7] = entry(0, true, false);
-    expect(() =>
-      rotateWorkspaceWrap(w, next(9), { dropPrivEpochs: [0] }),
-    ).toThrow(expect.objectContaining({ code: "bad_drop" }));
+    await expect(rotateWorkspaceWrap(w, next(9), { dropPrivEpochs: [0] })).rejects.toThrow(code("bad_drop"));
   });
 
-  it("an urgent rotation may exceed the soft cap up to 16 priv entries, no further", () => {
-    const at15 = rotateWorkspaceWrap(wrapAt(15, () => true), next(16), { clearsRotationDue: true });
+  it("an urgent rotation may exceed the soft cap up to 16 priv entries, no further", async () => {
+    const at15 = await rotateWorkspaceWrap(wrapAt(15, () => true), next(16), { clearsRotationDue: true });
     expect(privCount(at15)).toBe(WRAP_PRIV_HARD_CAP);
-    expect(() =>
+    await expect(
       rotateWorkspaceWrap(wrapAt(16, () => true), next(17), { clearsRotationDue: true }),
-    ).toThrow(expect.objectContaining({ code: "priv_cap" }));
+    ).rejects.toThrow(code("priv_cap"));
   });
 
-  it("refuses at 64 entries whatever the priv count", () => {
-    const ok = rotateWorkspaceWrap(wrapAt(63, () => false), next(64));
+  it("refuses at 64 entries whatever the priv count", async () => {
+    const ok = await rotateWorkspaceWrap(wrapAt(63, () => false), next(64));
     expect(ok.keyring).toHaveLength(WRAP_KEYRING_MAX);
-    expect(() => rotateWorkspaceWrap(wrapAt(64, () => false), next(65), { clearsRotationDue: true })).toThrow(
-      expect.objectContaining({ code: "hard_cap" }),
-    );
+    await expect(
+      rotateWorkspaceWrap(wrapAt(64, () => false), next(65), { clearsRotationDue: true }),
+    ).rejects.toThrow(code("hard_cap"));
   });
 });
 
@@ -314,10 +345,10 @@ describe("wrap v3 hardening", () => {
     await expect(decodeWorkspaceWrapV3(forged)).rejects.toThrow("malformed");
     await expect(decodeWorkspaceWrapV3(ok)).resolves.toBeTruthy();
     const prev = await decodeWorkspaceWrapV3(encodeWorkspaceWrap(priv0, wskOf(5)));
-    expect(() => rotateWorkspaceWrap(prev, { epoch: 1, priv: priv1, wsk: wskOf(5) })).toThrow(
+    await expect(rotateWorkspaceWrap(prev, { epoch: 1, priv: priv1, wsk: wskOf(5) })).rejects.toThrow(
       expect.objectContaining({ code: "wsk_reuse" }),
     );
-    expect(rotateWorkspaceWrap(prev, { epoch: 1, priv: priv1, wsk: wskOf(6) }).cur.epoch).toBe(1);
+    expect((await rotateWorkspaceWrap(prev, { epoch: 1, priv: priv1, wsk: wskOf(6) })).cur.epoch).toBe(1);
   });
 
   it("a PKCS8 that is not a 4096-bit RSA key is refused at decode and encode (control: a 4096-bit key passes)", async () => {

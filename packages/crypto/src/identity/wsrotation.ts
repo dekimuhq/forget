@@ -171,7 +171,8 @@ function plan(kind: "rotate" | "rewrap", input: PlanInput): PlanResult {
   }
   if (log.pending) return refuse({ code: "pending_identity_change" });
   const me = log.members.find((m) => m.uref === input.self.uref);
-  if (!me || me.held || me.removed) return refuse({ code: "signer_not_keyholder" });
+  // A held-back keyholder may plan a counter-rotation (a rotate), not a rewrap.
+  if (!me || me.removed || (me.held && kind !== "rotate")) return refuse({ code: "signer_not_keyholder" });
 
   const roster = new Map(input.roster.map((r) => [r.uref, r]));
   const vouched = input.vouched ?? new Set<string>();
@@ -202,8 +203,10 @@ function plan(kind: "rotate" | "rewrap", input: PlanInput): PlanResult {
     else if (r.state === "key_changed") hold(h.uref, "key_changed");
     else if (r.state === "stale") hold(h.uref, "stale");
     else if (r.idFp !== null && h.idFp !== null && r.idFp !== h.idFp) hold(h.uref, "key_changed");
-    else if (r.encKid !== h.encKid && !confirmed.has(h.uref)) {
-      // Never wrap to an encryption key the log does not endorse: a server can offer any key for a member.
+    else if (r.encKid !== h.encKid) {
+      // Wrap only to the encryption key the log records for the member: a server can offer any
+      // key, and confirming an identity (safety number) says nothing about an encryption key.
+      // A changed key reaches the log through an add, not through a rotation.
       hold(h.uref, "key_changed");
     } else {
       const firstContact = r.state === "first_contact" || r.idFp === null || !h.idFpProven;
@@ -211,7 +214,7 @@ function plan(kind: "rotate" | "rewrap", input: PlanInput): PlanResult {
       if (leaked && !confirmed.has(h.uref) && (firstContact || !vouched.has(h.uref))) {
         hold(h.uref, firstContact ? "first_contact" : "unvouched");
       } else {
-        out.wraps.push({ uref: h.uref, idFp: h.idFp, encKid: r.encKid });
+        out.wraps.push({ uref: h.uref, idFp: h.idFp, encKid: h.encKid });
       }
     }
   }
@@ -266,7 +269,8 @@ export function planRewrap(input: PlanInput): PlanResult {
  * The roots are `pinned` (urefs your device-local pins name) and `self`; an
  * entry vouches for the urefs it names (member or wraps) only when its signer's
  * uref is already vouched and the signer is not the leaked identity
- * `leakedIdFp`. Closure is iterated, so a member introduced only by the leaked
+ * `leakedIdFp`; it vouches only for members it introduces (genesis, add, bind,
+ * migrated), never for those a rotate or rewrap merely restates. Closure is iterated, so a member introduced only by the leaked
  * identity, and anyone that member introduces, stays unvouched.
  */
 export async function vouchedUrefs(
@@ -282,7 +286,9 @@ export async function vouchedUrefs(
     grew = false;
     applied.forEach((e, k) => {
       if (fps[k] === o.leakedIdFp || !out.has(e.signer.uref)) return;
-      for (const u of [e.member?.uref, ...(e.wraps ?? []).map((w) => w.uref)]) {
+      // Only members an entry introduces count: a rotate or rewrap merely restates its wrap set.
+      const introduced = e.type === "migrated" ? e.wraps!.map((w) => w.uref) : [e.member?.uref];
+      for (const u of introduced) {
         if (u !== undefined && !out.has(u)) {
           out.add(u);
           grew = true;

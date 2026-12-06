@@ -328,7 +328,7 @@ export async function wskCommit(wsId: string, wsPubKid: string, wsk: Uint8Array)
   return toBase64Url(new Uint8Array(await crypto.subtle.digest("SHA-256", toBuffer(msg))));
 }
 
-export type WrapCapCode = "hard_cap" | "soft_cap" | "priv_cap" | "epoch_gap" | "wsk_reuse" | "bad_drop";
+export type WrapCapCode = "hard_cap" | "soft_cap" | "priv_cap" | "epoch_gap" | "wsk_reuse" | "bad_drop" | "kid_reuse";
 
 /** A rotation cannot fit the wrap's size limits. `hard_cap` is for an administrator to resolve. */
 export class WrapCapError extends Error {
@@ -357,14 +357,21 @@ export interface RotateWrapOptions {
  * `dropPrivEpochs` names. Caps: more than 8 entries with `priv` is refused
  * (`soft_cap`) unless the rotation clears a pending removal, which may go up to
  * 16 (`priv_cap` beyond); more than 64 entries is `hard_cap`. The new `wsk`
- * must differ from every earlier one (`wsk_reuse`).
+ * must differ from every earlier one (`wsk_reuse`), and the new private key
+ * must be a 4096-bit RSA key whose kid no earlier epoch used (`kid_reuse`).
  */
-export function rotateWorkspaceWrap(
+export async function rotateWorkspaceWrap(
   prev: { cur: WorkspaceWrapCurrent & { kid: string }; keyring: readonly WorkspaceKeyringEntry[] },
   next: { epoch: number; priv: string; wsk: Uint8Array },
   opts: RotateWrapOptions = {},
-): WorkspaceWrapV3 {
+): Promise<WorkspaceWrapV3> {
   if (next.epoch !== prev.cur.epoch + 1) throw new WrapCapError("epoch_gap", "new epoch is not the next one");
+  // The new key must be a 4096-bit RSA key (VaultKeyMismatchError otherwise) and a new one: a kid an
+  // earlier epoch already used would let that epoch's holders open this epoch's inbound blobs.
+  const nextKid = await kidOfPrivatePkcs8(next.priv);
+  if (nextKid === prev.cur.kid || prev.keyring.some((k) => k.kid === nextKid)) {
+    throw new WrapCapError("kid_reuse", "new epoch reuses an earlier workspace key");
+  }
   if (next.wsk.length !== WSK_BYTES) throw new Error(`wsk must be ${WSK_BYTES} bytes`);
   const former: WorkspaceKeyringEntry = {
     epoch: prev.cur.epoch,

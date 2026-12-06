@@ -1000,6 +1000,7 @@ describe("workspace key rotation: member selection", () => {
       wraps: [await rec("u_alice", alice1, KA, 5), await rec("u_bob", bob, KB, 6), await rec("u_carol", carol, KC, 7), await rec("u_dave", null, KD, 8)],
       heldBack: [], removed: [], keyringEpochs: [0],
     });
+    log = await push(log, alice1, "add", { member: await rec("u_erin", erin, KE, 9) });
     const pendingView = await verifyWsLog(log, vopts({ leakedFrom: { [alice1.idFp]: alice.idFp }, idHist: { u_alice: [{ idFp: alice.idFp, fromSeq: 0 }] } }));
     expect(verified(pendingView).pending).not.toBeNull();
     const args = { leakedIdFp: alice.idFp, pinned: new Set<string>(), self: U["u_alice"]! };
@@ -1008,7 +1009,8 @@ describe("workspace key rotation: member selection", () => {
       leakedFrom: { [alice1.idFp]: alice.idFp },
       idHist: { u_alice: [{ idFp: alice.idFp, fromSeq: 0 }, { idFp: alice1.idFp, fromSeq: 4 }] },
     }));
-    expect([...(await vouchedUrefs(log, accepted, args))].sort()).toEqual(sorted("u_alice", "u_bob", "u_carol", "u_dave"));
+    // Accepted: erin, introduced by the new identity, is vouched; the rotate's restated wrap set vouches for nobody.
+    expect([...(await vouchedUrefs(log, accepted, args))].sort()).toEqual(sorted("u_alice", "u_erin"));
     expect([...(await vouchedUrefs(log, { state: "absent" }, args))]).toEqual([U["u_alice"]]);
   });
 
@@ -1022,9 +1024,14 @@ describe("workspace key rotation: member selection", () => {
     // The same in leaked mode, and a state of "pinned" does not make it endorsed.
     const leakedHeld = plan(planRotation(await input({ roster: offered, mode: "leaked", vouched: new Set([U["u_carol"]!]) })));
     expect(leakedHeld.heldBack.find((h) => h.uref === U["u_carol"])).toEqual({ uref: U["u_carol"], reason: "key_changed" });
-    // Confirmed by name: wrapped to the roster key. D8 and stale are never lifted by it.
-    const confirmed = plan(planRotation(await input({ roster: offered, confirmed: new Set([U["u_carol"]!]) })));
-    expect(confirmed.wraps.find((w) => w.uref === U["u_carol"])).toEqual({ uref: U["u_carol"], idFp: carol.idFp, encKid: kidOf("enc-other") });
+    // Confirming the identity (safety number) never changes which encryption key is wrapped: still held
+    // back, in either mode. A changed key reaches the log through an add.
+    for (const mode of ["ordinary", "leaked"] as const) {
+      const confirmed = plan(planRotation(await input({ roster: offered, mode, confirmed: new Set([U["u_carol"]!]), vouched: new Set([U["u_carol"]!]) })));
+      expect(confirmed.heldBack.find((h) => h.uref === U["u_carol"])).toEqual({ uref: U["u_carol"], reason: "key_changed" });
+      expect(confirmed.wraps.find((w) => w.uref === U["u_carol"])).toBeUndefined();
+      expect(JSON.stringify(confirmed.wraps)).not.toContain(kidOf("enc-other"));
+    }
     const still = plan(planRotation(await input({
       roster: roster({ u_carol: { encKid: kidOf("enc-other"), state: "key_changed" } }), confirmed: new Set([U["u_carol"]!]),
     })));
@@ -1150,7 +1157,7 @@ describe("workspace key rotation: wraps against the log", () => {
   async function newWrap() {
     const old = await decodeWorkspaceWrapV3(priv0); // the generation-1 wrap
     return decodeWorkspaceWrapV3(
-      await encodeWorkspaceWrapV3(rotateWorkspaceWrap(old, { epoch: 1, priv: priv1, wsk: wsk1 })),
+      await encodeWorkspaceWrapV3(await rotateWorkspaceWrap(old, { epoch: 1, priv: priv1, wsk: wsk1 })),
     );
   }
   const mismatch = (p: Promise<unknown>) => expectWsError(p, "wrap_mismatch");
@@ -1392,5 +1399,285 @@ describe("identity statement leakedPredecessor", () => {
       userId: "u_alice", encKid: KID, provider,
     });
     expect(none.leakedPredecessor).toBeNull();
+  });
+});
+
+// ── Second review round ───────────────────────────────────────────
+
+describe("workspace key rotation: second review round", () => {
+  let alice: IdentityKey;
+  let alice1: IdentityKey;
+  let bob: IdentityKey;
+  let carol: IdentityKey;
+  let dave: IdentityKey;
+  let mallory: IdentityKey;
+  let X: IdentityKey;
+  let U: Record<string, string>;
+  const K0 = kidOf("ws-key-0");
+  const K1 = kidOf("ws-key-1");
+  const K2 = kidOf("ws-key-2");
+  const K3 = kidOf("ws-key-3");
+  const KA = kidOf("enc-alice");
+  const KA2 = kidOf("enc-alice-2");
+  const KB = kidOf("enc-bob");
+  const KC = kidOf("enc-carol");
+  const KD = kidOf("enc-dave");
+  const KX = kidOf("enc-attacker");
+  let C0: string;
+  let C1: string;
+  let C2: string;
+  let C3: string;
+
+  beforeAll(async () => {
+    [alice, alice1, bob, carol, dave, mallory, X] = await Promise.all([
+      identityFor("u_alice", 11), identityFor("u_alice", 12), identityFor("u_bob", 21), identityFor("u_carol", 31),
+      identityFor("u_dave", 51), identityFor("u_mallory", 41), identityFor("u_x", 61),
+    ]);
+    U = {};
+    for (const u of ["u_alice", "u_bob", "u_carol", "u_dave", "u_mallory", "u_x", "u_ghost"]) U[u] = await urefOf(u);
+    [C0, C1, C2, C3] = await Promise.all(
+      [K0, K1, K2, K3].map((k, n) => wskCommit(WS, k, new Uint8Array(32).fill(n + 1))),
+    ) as [string, string, string, string];
+  });
+
+  const rec = async (userId: string, id: IdentityKey | null, encKid: string, n: number): Promise<WsLogMemberRecord> => ({
+    uref: U[userId]!, idFp: id ? id.idFp : null, encKid, wrapHash: await wh(n),
+  });
+  async function push(log: WsLogEntry[], by: IdentityKey, type: CreateWsLogEntryInput["type"], extra: Partial<CreateWsLogEntryInput> = {}): Promise<WsLogEntry[]> {
+    return [...log, await createWsLogEntry(by, { wsId: WS, log, signerUref: U[by.userId]!, type, ...extra })];
+  }
+  const opts = (extra: Partial<VerifyWsLogOptions> = {}): VerifyWsLogOptions => ({ wsId: WS, provider, urefs: U, allowRotate: true, ...extra });
+  async function rotate(
+    log: WsLogEntry[], by: IdentityKey,
+    o: { epoch?: number; kid?: string; commit?: string; wraps: Array<[string, IdentityKey | null, string]>; heldBack?: string[]; removed?: string[]; keyring?: number[] },
+  ): Promise<WsLogEntry[]> {
+    const epoch = o.epoch ?? 1;
+    return push(log, by, "rotate", {
+      epoch, wsPubKid: o.kid ?? K1, wskCommit: o.commit ?? C1,
+      wraps: await Promise.all(o.wraps.map(([u, id, k], n) => rec(u, id, k, 50 + n))),
+      heldBack: (o.heldBack ?? []).map((u) => U[u]!), removed: (o.removed ?? []).map((u) => U[u]!),
+      keyringEpochs: o.keyring ?? [epoch - 1],
+    });
+  }
+  async function team(): Promise<WsLogEntry[]> {
+    let log = await push([], alice, "genesis", { epoch: 0, wsPubKid: K0, wskCommit: C0, member: await rec("u_alice", alice, KA, 1) });
+    log = await push(log, alice, "add", { member: await rec("u_bob", bob, KB, 2) });
+    log = await push(log, alice, "add", { member: await rec("u_carol", carol, KC, 3) });
+    return log;
+  }
+  const leakedFrom = () => ({ [alice1.idFp]: alice.idFp });
+  const histAccepted = (fromSeq: number) => ({ u_alice: [{ idFp: alice.idFp, fromSeq: 0 }, { idFp: alice1.idFp, fromSeq }] });
+  const pendingHist = () => ({ u_alice: [{ idFp: alice.idFp, fromSeq: 0 }] });
+  const code = async (p: Promise<unknown>): Promise<string> =>
+    p.then(() => "OK", (e: unknown) => (e instanceof WsLogError ? e.code : `other:${String(e)}`));
+
+  it("pins are applied-head pins: one that points into the pending zone, or that a withheld uref answer re-opens, is log_rollback", async () => {
+    let log = await team();
+    log = await rotate(log, alice1, { wraps: [["u_alice", alice1, KA2], ["u_bob", bob, KB], ["u_carol", carol, KC]] });
+    const accepted = verified(await verifyWsLog(log, opts({ idHist: histAccepted(3), leakedFrom: leakedFrom() })));
+    expect(accepted.head.seq).toBe(3);
+    // A hostile server hides the userId→uref answer: the same log is now pending and the applied head regresses.
+    await expectWsError(
+      verifyWsLog(log, opts({ idHist: histAccepted(3), leakedFrom: leakedFrom(), urefs: null, pin: accepted.head })),
+      "log_rollback",
+    );
+    // A pin naming an entry that is served but not applied.
+    const withBob = await push(log, bob, "v2only");
+    const pin = { seq: 3, headHash: await wsLogEntryHash(withBob[3]!) };
+    await expectWsError(verifyWsLog(withBob, opts({ leakedFrom: leakedFrom(), idHist: pendingHist(), pin })), "log_rollback");
+    // Control: a pin at the applied head, with the identity pending, is fine.
+    const ok = verified(await verifyWsLog(withBob, opts({
+      leakedFrom: leakedFrom(), idHist: pendingHist(), pin: { seq: 2, headHash: await wsLogEntryHash(withBob[2]!) },
+    })));
+    expect(ok.head.seq).toBe(2);
+  });
+
+  it("a violation hidden behind a pending rotate is refused now, not after the user accepts the identity", async () => {
+    let log = await team();
+    log = await rotate(log, alice1, { wraps: [["u_alice", alice1, KA2], ["u_bob", bob, KB]], heldBack: ["u_carol"] });
+    // carol, held back by the pending rotate, signs an add of an attacker in the pending zone.
+    const bad = await push(log, carol, "add", { member: await rec("u_x", X, KX, 8) });
+    const o = opts({ leakedFrom: leakedFrom(), idHist: pendingHist() });
+    await expectWsError(verifyWsLog(bad, o), "signer_not_keyholder");
+    // Same log, accepted by the device: the same refusal (the prompt would have led here).
+    await expectWsError(verifyWsLog(bad, opts({ leakedFrom: leakedFrom(), idHist: histAccepted(3) })), "signer_not_keyholder");
+    // Control: without that entry the user is asked.
+    expect(verified(await verifyWsLog(log, o)).pending).not.toBeNull();
+    // A held member's own rotate in the pending zone is a counter-rotation and stays valid after the accept.
+    const counter = await rotate(log, carol, {
+      epoch: 2, kid: K2, commit: C2, keyring: [0], wraps: [["u_carol", carol, KC]], heldBack: ["u_alice", "u_bob"],
+    });
+    expect(verified(await verifyWsLog(counter, o)).pending).not.toBeNull();
+    // Entries after the pending rotate are judged by their content too, not only their signer.
+    const nonsense = await push(log, bob, "remove", { uref: U["u_x"]! });
+    await expectWsError(verifyWsLog(nonsense, o), "bad_remove");
+    expect(verified(await verifyWsLog(await push(log, bob, "remove", { uref: U["u_carol"]! }), o)).pending).not.toBeNull();
+  });
+
+  it("a kp-less bind is a claim in every verifier: keyful and keyless reach the same result, with or without a rotate that restates it", async () => {
+    const m0 = await macKey(K0, 7);
+    const m1 = await macKey(K1, 8);
+    let log = await push([], alice, "genesis", { epoch: 0, wsPubKid: K0, wskCommit: C0, member: await rec("u_alice", alice, KA, 1) });
+    log = await push(log, alice, "add", { member: await rec("u_dave", null, KD, 2) });
+    log = await push(log, alice, "bind", { member: await rec("u_dave", dave, KD, 2) }); // no mac: no kp
+    expect(log[2]!.kp).toBeUndefined();
+    const keyful = opts({ macV2: [m0, m1] });
+    const keyless = opts({ macV2: [m1] });
+    // The honest rotate restates dave as unbound.
+    const honest = await rotate(log, alice, { wraps: [["u_alice", alice, KA], ["u_dave", null, KD]] });
+    expect(await code(verifyWsLog(honest, keyful))).toBe("OK");
+    expect(await code(verifyWsLog(honest, keyless))).toBe("OK");
+    const dv = (v: WsLogVerification) => verified(v).members.find((m) => m.userId === "u_dave")!;
+    expect(dv(await verifyWsLog(honest, keyless))).toMatchObject({ idFp: null, claimedIdFp: null });
+    // M restates the claimed attacker identity: refused alike.
+    let forged = await push([], alice, "genesis", { epoch: 0, wsPubKid: K0, wskCommit: C0, member: await rec("u_alice", alice, KA, 1) });
+    forged = await push(forged, alice, "add", { member: await rec("u_dave", null, KD, 2) });
+    forged = await push(forged, alice, "bind", { member: await rec("u_dave", X, KD, 2) });
+    const restated = await rotate(forged, alice, { wraps: [["u_alice", alice, KA], ["u_dave", X, KD]] });
+    expect(await code(verifyWsLog(restated, keyful))).toBe("bad_rotate");
+    expect(await code(verifyWsLog(restated, keyless))).toBe("bad_rotate");
+    // And X cannot sign as dave on either (the same code on both, not bind_unverifiable on one).
+    const asDave = await createWsLogEntry(X, { wsId: WS, log: forged, signerUref: U["u_dave"]!, type: "add", member: await rec("u_carol", carol, KC, 9) });
+    expect(await code(verifyWsLog([...forged, asDave], keyful))).toBe("signer_not_keyholder");
+    expect(await code(verifyWsLog([...forged, asDave], keyless))).toBe("signer_not_keyholder");
+    // Control: a bind that carries a kp this verifier merely cannot check is recorded unproven, not refused.
+    let withKp = await push([], alice, "genesis", { epoch: 0, wsPubKid: K0, wskCommit: C0, member: await rec("u_alice", alice, KA, 1) });
+    withKp = await push(withKp, alice, "add", { member: await rec("u_dave", null, KD, 2) });
+    withKp = await push(withKp, alice, "bind", { member: await rec("u_dave", dave, KD, 2), mac: m0 });
+    withKp = await rotate(withKp, alice, { wraps: [["u_alice", alice, KA], ["u_dave", dave, KD]] });
+    expect(dv(await verifyWsLog(withKp, keyless))).toMatchObject({ idFp: dave.idFp, idFpProven: false });
+    expect(dv(await verifyWsLog(withKp, keyful))).toMatchObject({ idFp: dave.idFp, idFpProven: true });
+  });
+
+  it("a rotate or rewrap never changes another member's encryption key; the signer's own new key is allowed", async () => {
+    const t = await team();
+    const swapped = await rotate(t, alice, { wraps: [["u_alice", alice, KA], ["u_bob", bob, KX], ["u_carol", carol, KC]] });
+    await expectWsError(verifyWsLog(swapped, opts()), "bad_rotate");
+    const rewrapSwapped = await push(t, alice, "rewrap", {
+      wskCommit: C0, keyringEpochs: [], heldBack: [],
+      wraps: [await rec("u_alice", alice, KA, 60), await rec("u_bob", bob, KX, 61), await rec("u_carol", carol, KC, 62)],
+    });
+    await expectWsError(verifyWsLog(rewrapSwapped, opts()), "bad_rewrap");
+    // Control: the signer may carry its own new key, and unchanged keys pass.
+    const own = await rotate(t, alice, { wraps: [["u_alice", alice, KA2], ["u_bob", bob, KB], ["u_carol", carol, KC]] });
+    expect(verified(await verifyWsLog(own, opts())).members.find((m) => m.userId === "u_alice")!.encKid).toBe(KA2);
+    // A counter-rotation by a held member cannot slip a key in for anyone else either.
+    const garbage = await rotate(t, carol, { wraps: [["u_carol", carol, KC]], heldBack: ["u_alice", "u_bob"] });
+    const counter = await rotate(garbage, alice, {
+      epoch: 2, kid: K2, commit: C2, keyring: [0], wraps: [["u_alice", alice, KA]], heldBack: ["u_bob"], removed: ["u_carol"],
+    });
+    verified(await verifyWsLog(counter, opts()));
+  });
+
+  it("succession_cannot_take_another_holders_identity: idfp_reused in a leaked-phrase rotate", async () => {
+    // bob is (mis)bound to the identity alice's replacement will use.
+    let log = await push([], alice, "genesis", { epoch: 0, wsPubKid: K0, wskCommit: C0, member: await rec("u_alice", alice, KA, 1) });
+    log = await push(log, alice, "add", { member: await rec("u_bob", alice1, KB, 2) });
+    log = await rotate(log, alice1, { wraps: [["u_alice", alice1, KA2], ["u_bob", alice1, KB]] });
+    await expectWsError(
+      verifyWsLog(log, opts({ leakedFrom: leakedFrom(), idHist: histAccepted(2) })),
+      "idfp_reused",
+    );
+    // Control: with an unrelated bob the same shape is a normal pending rotate.
+    let ok = await push([], alice, "genesis", { epoch: 0, wsPubKid: K0, wskCommit: C0, member: await rec("u_alice", alice, KA, 1) });
+    ok = await push(ok, alice, "add", { member: await rec("u_bob", bob, KB, 2) });
+    ok = await rotate(ok, alice1, { wraps: [["u_alice", alice1, KA2], ["u_bob", bob, KB]] });
+    expect(verified(await verifyWsLog(ok, opts({ leakedFrom: leakedFrom(), idHist: pendingHist() }))).pending).not.toBeNull();
+  });
+
+  it("a held-back member signing anything but a rotate in the pending zone is refused", async () => {
+    // alice's rotate holds carol back (applied), then a pending rotate by alice's new identity.
+    let log = await team();
+    log = await rotate(log, alice, { wraps: [["u_alice", alice, KA], ["u_bob", bob, KB]], heldBack: ["u_carol"] });
+    log = await rotate(log, alice1, {
+      epoch: 2, kid: K2, commit: C2, keyring: [1, 0], wraps: [["u_alice", alice1, KA2], ["u_bob", bob, KB]], heldBack: ["u_carol"],
+    });
+    const o = opts({ leakedFrom: leakedFrom(), idHist: pendingHist() });
+    expect(verified(await verifyWsLog(log, o)).pending!.seq).toBe(4);
+    for (const type of ["add", "remove"] as const) {
+      const extra: Partial<CreateWsLogEntryInput> = type === "add" ? { member: await rec("u_x", X, KX, 8) } : { uref: U["u_bob"]! };
+      await expectWsError(verifyWsLog(await push(log, carol, type, extra), o), "signer_not_keyholder");
+    }
+    // Her own rotate (a counter-rotation) is let through.
+    const counter = await rotate(log, carol, {
+      epoch: 3, kid: K3, commit: C3, keyring: [0], wraps: [["u_carol", carol, KC]], heldBack: ["u_alice", "u_bob"],
+    });
+    expect(verified(await verifyWsLog(counter, o)).pending).not.toBeNull();
+  });
+
+  // ── Planner ───────────────────────────────────────────────────
+
+  const roster = (): RosterMember[] => [
+    { uref: U["u_alice"]!, idFp: alice.idFp, encKid: KA, state: "pinned" },
+    { uref: U["u_bob"]!, idFp: bob.idFp, encKid: KB, state: "pinned" },
+  ];
+  const self = () => ({ uref: U["u_alice"]!, idFp: alice.idFp, encKid: KA });
+
+  it("a held-back keyholder plans a counter-rotation; a rewrap, a removed or an unknown self is refused", async () => {
+    const t = await team();
+    const garbage = await rotate(t, carol, { wraps: [["u_carol", carol, KC]], heldBack: ["u_alice", "u_bob"] });
+    const lv = await verifyWsLog(garbage, opts());
+    expect(verified(lv).members.find((m) => m.userId === "u_alice")!.held).toBe(true);
+    const base: PlanInput = { mode: "ordinary", log: lv, self: self(), roster: roster(), confirmedAbsent: new Set([U["u_carol"]!]) };
+    const r = planRotation(base);
+    if (!r.ok) throw new Error(JSON.stringify(r.refusal));
+    expect(r.plan.wraps.map((w) => w.uref)).toEqual([U["u_alice"]]);
+    expect(r.plan.heldBack).toEqual([{ uref: U["u_bob"], reason: "held_before" }]);
+    expect(r.plan.entryRemoved).toEqual([U["u_carol"]]);
+    // The plan is a counter-rotation the verifier accepts.
+    const entry = await createWsLogEntry(alice, {
+      wsId: WS, log: garbage, type: "rotate", signerUref: U["u_alice"]!, epoch: 2, wsPubKid: K2, wskCommit: C2,
+      wraps: await Promise.all(r.plan.wraps.map(async (w, n) => ({ ...w, wrapHash: await wh(90 + n) }))),
+      heldBack: r.plan.heldBack.map((h) => h.uref), removed: r.plan.entryRemoved, keyringEpochs: [0],
+    });
+    expect(verified(await verifyWsLog([...garbage, entry], opts())).epoch).toBe(2);
+    // Other kinds and other selfs.
+    expect(planRewrap(base)).toEqual({ ok: false, refusal: { code: "signer_not_keyholder" } });
+    expect(planRotation({ ...base, self: { uref: U["u_x"]!, idFp: X.idFp, encKid: KX } })).toEqual({
+      ok: false, refusal: { code: "signer_not_keyholder" },
+    });
+    const removed = await verifyWsLog(await push(t, alice, "remove", { uref: U["u_carol"]! }), opts());
+    expect(planRotation({ ...base, log: removed, self: { uref: U["u_carol"]!, idFp: carol.idFp, encKid: KC } })).toEqual({
+      ok: false, refusal: { code: "signer_not_keyholder" },
+    });
+  });
+
+  it("plan fields: a rewrap has no entryRemoved, and commitRemoved never names a logged member", async () => {
+    const t = await team();
+    const removedLog = await verifyWsLog(await push(t, alice, "remove", { uref: U["u_carol"]! }), opts());
+    const input: PlanInput = {
+      mode: "ordinary", log: removedLog, self: self(), roster: roster(),
+      wrapIndex: [U["u_alice"]!, U["u_bob"]!, U["u_carol"]!, U["u_ghost"]!],
+    };
+    const rot = planRotation(input);
+    const rew = planRewrap(input);
+    if (!rot.ok || !rew.ok) throw new Error("refused");
+    // The removed member is for the signed entry in a rotate only.
+    expect(rot.plan.entryRemoved).toEqual([U["u_carol"]]);
+    expect(rew.plan.entryRemoved).toEqual([]);
+    // The ghost is for the commit; the logged member (removed, off the roster, still in the index) is not.
+    expect(rot.plan.commitRemoved).toEqual([U["u_ghost"]]);
+    expect(rew.plan.commitRemoved).toEqual([U["u_ghost"]]);
+  });
+
+  it("vouchedUrefs: an honest rotate that merely restates a leaked-key-inserted member does not vouch for it", async () => {
+    let log = await push([], alice, "genesis", { epoch: 0, wsPubKid: K0, wskCommit: C0, member: await rec("u_alice", alice, KA, 1) });
+    log = await push(log, alice, "add", { member: await rec("u_bob", bob, KB, 2) });
+    log = await push(log, alice, "add", { member: await rec("u_mallory", mallory, KD, 3) }); // inserted with the leaked key
+    const args = { leakedIdFp: alice.idFp, pinned: new Set([U["u_bob"]!]), self: U["u_alice"]! };
+    const before = await vouchedUrefs(log, verified(await verifyWsLog(log, opts())), args);
+    expect(before.has(U["u_mallory"]!)).toBe(false);
+    log = await rotate(log, bob, { wraps: [["u_alice", alice, KA], ["u_bob", bob, KB], ["u_mallory", mallory, KD]] });
+    const after = await vouchedUrefs(log, verified(await verifyWsLog(log, opts())), args);
+    expect(after.has(U["u_mallory"]!)).toBe(false);
+    // A migrated listing does introduce its members.
+    const mig = await push([], bob, "migrated", {
+      epoch: 0, wsPubKid: K0, wrapIndexDigest: C0, basis: "pinned",
+      wraps: [await rec("u_bob", bob, KB, 2), await rec("u_carol", carol, KC, 3)],
+    });
+    const m = await vouchedUrefs(mig, verified(await verifyWsLog(mig, opts())), { ...args, pinned: new Set() });
+    expect(m.has(U["u_carol"]!)).toBe(false); // bob is not yet vouched here: not a root
+    const m2 = await vouchedUrefs(mig, verified(await verifyWsLog(mig, opts())), args);
+    expect(m2.has(U["u_carol"]!)).toBe(true);
   });
 });
