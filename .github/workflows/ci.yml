@@ -76,13 +76,19 @@ jobs:
           cat > "$WORK/clock-shift.mjs" <<'SHIM'
           // Offset (not freeze) the wall clock by CLOCK_OFFSET_DAYS; explicit
           // Date arguments pass through, only "what time is it now" moves.
+          // `now` is an ordinary own property of the real Date (no Proxy `get`
+          // trap), so a test that replaces Date.now (a spy or a mock) is honoured
+          // instead of being silently bypassed by the probe.
           const days = Number(process.env.CLOCK_OFFSET_DAYS || 0);
           if (days) {
             const OFF = days * 86400000;
             const RealDate = Date;
+            const realNow = RealDate.now.bind(RealDate);
+            Object.defineProperty(RealDate, "now", {
+              value: () => realNow() + OFF, writable: true, configurable: true, enumerable: false,
+            });
             globalThis.Date = new Proxy(RealDate, {
-              construct(T, a) { return a.length ? new RealDate(...a) : new RealDate(RealDate.now() + OFF); },
-              get(T, p, r) { return p === "now" ? () => RealDate.now() + OFF : Reflect.get(T, p, r); },
+              construct(T, a) { return a.length ? new RealDate(...a) : new RealDate(RealDate.now()); },
             });
           }
           SHIM
