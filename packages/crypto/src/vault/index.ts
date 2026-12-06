@@ -72,8 +72,28 @@ export {
   WSK_BYTES,
   PDK_INFO,
 } from "./blob.js";
-export { encodeWorkspaceWrap, decodeWorkspaceWrap } from "./wrap.js";
-export type { WorkspaceWrapPayload } from "./wrap.js";
+export {
+  encodeWorkspaceWrap,
+  decodeWorkspaceWrap,
+  encodeWorkspaceWrapV3,
+  decodeWorkspaceWrapV3,
+  rotateWorkspaceWrap,
+  kidOfPrivatePkcs8,
+  wskCommit,
+  WrapCapError,
+  WRAP_PRIV_SOFT_CAP,
+  WRAP_PRIV_HARD_CAP,
+  WRAP_KEYRING_MAX,
+} from "./wrap.js";
+export type {
+  WorkspaceWrapPayload,
+  WorkspaceWrapV3,
+  WorkspaceWrapCurrent,
+  WorkspaceKeyringEntry,
+  DecodedWorkspaceWrap,
+  RotateWrapOptions,
+  WrapCapCode,
+} from "./wrap.js";
 export type {
   BlobKeys,
   DecryptedBlob,

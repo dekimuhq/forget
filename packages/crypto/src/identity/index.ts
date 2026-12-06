@@ -68,7 +68,28 @@ export type {
   WsMemberStatus,
   WsLogMember,
   WsLogVerification,
+  WsLogEpoch,
+  WsLogPending,
   CreateWsLogEntryInput,
 } from "./wslog.js";
+
+export {
+  verifyWrapAgainstLog,
+  planRotation,
+  planRewrap,
+  vouchedUrefs,
+  rotationCorroboration,
+} from "./wsrotation.js";
+export type {
+  RosterState,
+  RosterMember,
+  HeldBackReason,
+  PlannedWrap,
+  RotationPlan,
+  PlanRefusal,
+  PlanResult,
+  PlanInput,
+  RotationCorroboration,
+} from "./wsrotation.js";
 
 export { jcs } from "./jcs.js";
