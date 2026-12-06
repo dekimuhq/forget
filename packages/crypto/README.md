@@ -37,6 +37,24 @@ const stored = encryptFields(profile, ["taxId", "paymentRef"], key);
 const visible = decryptFields(stored, ["taxId", "paymentRef"], key);
 ```
 
+### `enc:v2:` — bound to its location
+
+`enc:v1:` authenticates the value but not where it is stored, so someone who can write to the store can copy a ciphertext from one record or field to another and it still opens. New code should use v2:
+
+```ts
+import { loadKey, encryptFieldV2, decryptFieldV2 } from "@dekimuhq/crypto";
+
+const context = { store: "billing:profile", record: userId, field: "taxId" };
+const ct = encryptFieldV2("ES-B12345678", key, context);
+const pt = decryptFieldV2(ct, key, context); // throws FieldDecryptError on any failure
+```
+
+- Build the context from what you asked the store for, never from data read back with the value.
+- `decryptFieldV2` never returns `""` for a failure and never passes plaintext through. Codes: `not_encrypted`, `v1_refused`, `unreadable`.
+- To migrate, pass `{ acceptV1: true }`, re-write every value as v2, then remove the option. `acceptV1` accepts `enc:v1:` values only: v1 stores an empty field as `""`, and a store may still hold unencrypted values from before, so handle `""` yourself and encrypt the rest before you switch readers.
+- v2 does not detect an older value of the same field being put back.
+- Upgrade every reader before the first v2 write. Versions before this one treat a v2 value as plaintext.
+
 ### Key management
 
 The package never reads environment variables. Callers pass an explicit `EncryptionKey` (via `loadKey(rawBase64)`), so test setups, key rotation, and per-tenant keys all stay in caller-side code. A typical server-side wrapper:
