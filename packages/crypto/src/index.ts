@@ -22,6 +22,7 @@ export type { Signer } from "./signer";
  */
 
 const PREFIX = "enc:v1:";
+const PREFIX_V2 = "enc:v2:";
 const IV_BYTES = 12;
 const TAG_BYTES = 16;
 
@@ -51,25 +52,98 @@ export function encryptField(plain: string, key: EncryptionKey): string {
   return PREFIX + Buffer.concat([iv, tag, ct]).toString("base64");
 }
 
+/** Open `iv || tag || ciphertext`. Throws on anything that does not authenticate. */
+function open(body: string, key: EncryptionKey, aad?: Buffer): string {
+  const payload = Buffer.from(body, "base64");
+  if (payload.length < IV_BYTES + TAG_BYTES) throw new Error("payload too short");
+  const iv = payload.subarray(0, IV_BYTES);
+  const tag = payload.subarray(IV_BYTES, IV_BYTES + TAG_BYTES);
+  const ct = payload.subarray(IV_BYTES + TAG_BYTES);
+  const decipher = createDecipheriv("aes-256-gcm", key.bytes, iv, { authTagLength: TAG_BYTES });
+  if (aad) decipher.setAAD(aad);
+  decipher.setAuthTag(tag);
+  return Buffer.concat([decipher.update(ct), decipher.final()]).toString("utf8");
+}
+
 export function decryptField(value: string, key: EncryptionKey): string {
+  // v2 needs a context this signature cannot take: a failure, never a pass-through.
+  if (value.startsWith(PREFIX_V2)) return "";
   if (value === "" || !value.startsWith(PREFIX)) return value;
   try {
-    const payload = Buffer.from(value.slice(PREFIX.length), "base64");
-    if (payload.length < IV_BYTES + TAG_BYTES) return "";
-    const iv = payload.subarray(0, IV_BYTES);
-    const tag = payload.subarray(IV_BYTES, IV_BYTES + TAG_BYTES);
-    const ct = payload.subarray(IV_BYTES + TAG_BYTES);
-    const decipher = createDecipheriv("aes-256-gcm", key.bytes, iv);
-    decipher.setAuthTag(tag);
-    const pt = Buffer.concat([decipher.update(ct), decipher.final()]);
-    return pt.toString("utf8");
+    return open(value.slice(PREFIX.length), key);
   } catch {
     return "";
   }
 }
 
 export function isEncrypted(value: string): boolean {
-  return value.startsWith(PREFIX);
+  return value.startsWith(PREFIX) || value.startsWith(PREFIX_V2);
+}
+
+/**
+ * Where an `enc:v2:` value lives. All three parts are authenticated, so a
+ * ciphertext copied to another store, record or field does not open. Take them
+ * from what you asked the store for, never from the value you read back.
+ */
+export interface FieldContext {
+  /** Application and collection, e.g. "billing:profile". */
+  readonly store: string;
+  /** The owning record, e.g. a user or workspace id. */
+  readonly record: string;
+  readonly field: string;
+}
+
+export class FieldDecryptError extends Error {
+  constructor(readonly code: "not_encrypted" | "v1_refused" | "unreadable") {
+    super(`field decryption failed: ${code}`);
+    this.name = "FieldDecryptError";
+  }
+}
+
+function fieldAad({ store, record, field }: FieldContext): Buffer {
+  const parts = [store, record, field];
+  if (parts.some((part) => typeof part !== "string" || part === "")) {
+    throw new TypeError("field context needs a non-empty store, record and field");
+  }
+  // A JSON array keeps the parts separate whatever characters they contain.
+  return Buffer.from(JSON.stringify(["enc:v2", ...parts]), "utf8");
+}
+
+/**
+ * AES-256-GCM with the location bound as additional data.
+ * Wire format: `enc:v2:<base64(iv || tag || ciphertext)>`.
+ * The empty string is sealed too: a blanked value in the store is then an error.
+ */
+export function encryptFieldV2(plain: string, key: EncryptionKey, context: FieldContext): string {
+  const iv = randomBytes(IV_BYTES);
+  const cipher = createCipheriv("aes-256-gcm", key.bytes, iv);
+  cipher.setAAD(fieldAad(context));
+  const ct = Buffer.concat([cipher.update(plain, "utf8"), cipher.final()]);
+  return PREFIX_V2 + Buffer.concat([iv, cipher.getAuthTag(), ct]).toString("base64");
+}
+
+/**
+ * Fails closed: returns the plaintext or throws `FieldDecryptError`.
+ * `acceptV1` is for a migration window only. A v1 value carries no location,
+ * so while it is set a v1 ciphertext can still be moved between fields.
+ */
+export function decryptFieldV2(
+  value: string,
+  key: EncryptionKey,
+  context: FieldContext,
+  options: { acceptV1?: boolean } = {},
+): string {
+  const aad = fieldAad(context);
+  const v2 = value.startsWith(PREFIX_V2);
+  if (!v2) {
+    if (!value.startsWith(PREFIX)) throw new FieldDecryptError("not_encrypted");
+    if (!options.acceptV1) throw new FieldDecryptError("v1_refused");
+  }
+  try {
+    return v2 ? open(value.slice(PREFIX_V2.length), key, aad) : open(value.slice(PREFIX.length), key);
+  } catch {
+    throw new FieldDecryptError("unreadable");
+  }
 }
 
 /**
