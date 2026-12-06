@@ -1,4 +1,5 @@
 import { wskCommit } from "../vault/wrap.js";
+import { toBase64Url } from "../vault/encoding.js";
 import type { DecodedWorkspaceWrap } from "../vault/wrap.js";
 import { identityFingerprint } from "./identity.js";
 import { WsLogError } from "./wslog.js";
@@ -20,18 +21,30 @@ function mismatch(note: string): never {
  * the key-derived generation), and an epoch without one must not carry a `wsk`
  * nobody can check. Throws WsLogError `wrap_mismatch`.
  *
+ * Pass `member` (from the log's `members`) to judge that member's own wrap,
+ * which may be older than the log's current epoch when they were held back.
  * The wrap must be the one the log names for this member: compare its stored
- * bytes with wrapHash separately. A log with a `pending` entry is judged at its
- * last applied epoch.
+ * bytes with wrapHash separately. A log with a `pending` entry is refused
+ * (reason `pending`): which epoch applies is not decided yet. A workspace whose
+ * entry 0 records no `wskCommit` has none to check, so a wrap that carries a
+ * `wsk` for it is refused until a `rewrap` records one.
  */
 export async function verifyWrapAgainstLog(
   wrap: DecodedWorkspaceWrap,
   log: WsLogVerification,
+  member?: WsLogMember,
 ): Promise<void> {
   if (log.state !== "verified") mismatch("no verified log");
+  if (log.pending) mismatch("pending: the log holds an entry that waits for an identity acceptance");
   const byEpoch = new Map(log.epochs.map((x) => [x.epoch, x]));
-  if (wrap.cur.epoch !== log.epoch) mismatch("current epoch is not the log's");
-  const want = log.keyringEpochs;
+  // A member's own wrap is judged against what the log says it carries; a
+  // held-back member's wrap is older than the log's current epoch.
+  const wantEpoch = member ? member.wrapEpoch : log.epoch;
+  if (wrap.cur.epoch !== wantEpoch) mismatch("current epoch is not the log's");
+  const wsks = [wrap.cur.wsk, ...wrap.keyring.map((k) => k.wsk)].filter((x): x is Uint8Array => x !== undefined);
+  const key = (b: Uint8Array): string => toBase64Url(b);
+  if (new Set(wsks.map(key)).size !== wsks.length) mismatch("one secret serves two epochs");
+  const want = member ? member.wrapKeyringEpochs : log.keyringEpochs;
   if (wrap.keyring.length !== want.length || wrap.keyring.some((k, i) => k.epoch !== want[i])) {
     mismatch("keyring epochs differ from the log's");
   }
@@ -99,8 +112,17 @@ export interface PlannedWrap {
 export interface RotationPlan {
   wraps: PlannedWrap[];
   heldBack: Array<{ uref: string; reason: HeldBackReason }>;
-  /** Urefs to drop: removed members, absent keyholders the caller confirmed, wrap-index entries nobody logged. */
-  removed: string[];
+  /**
+   * For the signed rotate entry's `removed`: members an admin's `remove` entry
+   * named, and absent keyholders the user confirmed. Always empty for a rewrap,
+   * whose entry has no such list.
+   */
+  entryRemoved: string[];
+  /**
+   * For the server-side commit only, never in the log: wrap-index entries that
+   * have no roster entry and no log record (a ghost or an erased account).
+   */
+  commitRemoved: string[];
   /** Roster members the log does not list: they join through an `add` afterwards, never through a rotate. */
   notLogged: string[];
 }
@@ -154,7 +176,7 @@ function plan(kind: "rotate" | "rewrap", input: PlanInput): PlanResult {
   const roster = new Map(input.roster.map((r) => [r.uref, r]));
   const vouched = input.vouched ?? new Set<string>();
   const confirmed = input.confirmed ?? new Set<string>();
-  const out: RotationPlan = { wraps: [], heldBack: [], removed: [], notLogged: [] };
+  const out: RotationPlan = { wraps: [], heldBack: [], entryRemoved: [], commitRemoved: [], notLogged: [] };
   const unconfirmed: string[] = [];
   const hold = (uref: string, reason: HeldBackReason): void => {
     out.heldBack.push({ uref, reason });
@@ -162,7 +184,7 @@ function plan(kind: "rotate" | "rewrap", input: PlanInput): PlanResult {
 
   for (const h of log.members as readonly WsLogMember[]) {
     if (h.removed) {
-      out.removed.push(h.uref);
+      if (kind === "rotate") out.entryRemoved.push(h.uref);
       continue;
     }
     if (h.uref === input.self.uref) {
@@ -172,7 +194,7 @@ function plan(kind: "rotate" | "rewrap", input: PlanInput): PlanResult {
     const r = roster.get(h.uref);
     if (!r) {
       if (kind === "rewrap") hold(h.uref, "not_on_roster");
-      else if (input.confirmedAbsent?.has(h.uref)) out.removed.push(h.uref);
+      else if (input.confirmedAbsent?.has(h.uref)) out.entryRemoved.push(h.uref);
       else unconfirmed.push(h.uref);
       continue;
     }
@@ -180,8 +202,11 @@ function plan(kind: "rotate" | "rewrap", input: PlanInput): PlanResult {
     else if (r.state === "key_changed") hold(h.uref, "key_changed");
     else if (r.state === "stale") hold(h.uref, "stale");
     else if (r.idFp !== null && h.idFp !== null && r.idFp !== h.idFp) hold(h.uref, "key_changed");
-    else {
-      const firstContact = r.state === "first_contact" || r.idFp === null;
+    else if (r.encKid !== h.encKid && !confirmed.has(h.uref)) {
+      // Never wrap to an encryption key the log does not endorse: a server can offer any key for a member.
+      hold(h.uref, "key_changed");
+    } else {
+      const firstContact = r.state === "first_contact" || r.idFp === null || !h.idFpProven;
       const leaked = input.mode === "leaked";
       if (leaked && !confirmed.has(h.uref) && (firstContact || !vouched.has(h.uref))) {
         hold(h.uref, firstContact ? "first_contact" : "unvouched");
@@ -193,7 +218,7 @@ function plan(kind: "rotate" | "rewrap", input: PlanInput): PlanResult {
   const logged = new Set(log.members.map((m) => m.uref));
   for (const r of input.roster) if (!logged.has(r.uref)) out.notLogged.push(r.uref);
   for (const u of input.wrapIndex ?? []) {
-    if (!roster.has(u) && !logged.has(u) && !out.removed.includes(u)) out.removed.push(u);
+    if (!roster.has(u) && !logged.has(u) && !out.commitRemoved.includes(u)) out.commitRemoved.push(u);
   }
   if (unconfirmed.length > 0) return refuse({ code: "unconfirmed_absent", urefs: unconfirmed });
   return { ok: true, plan: out };
@@ -206,9 +231,14 @@ function plan(kind: "rotate" | "rewrap", input: PlanInput): PlanResult {
  * - pinned and matching: wrapped; first contact or no identity: wrapped in
  *   ordinary mode, held back in leaked mode unless confirmed by name;
  * - key changed (D8 open) or stale vault: held back;
- * - wrap-index entry with no roster entry and no log record: `removed`;
- * - a logged keyholder the roster no longer shows is `removed` only when an
- *   admin's `remove` entry names them or the caller confirmed it
+ * - a roster encryption key the log does not record for the member holds them
+ *   back (`key_changed`) unless the user confirmed them: it never wraps to a key
+ *   the log does not endorse;
+ * - a member whose identity rests on a bind this verifier could not check
+ *   (`idFpProven: false`) counts as first contact;
+ * - wrap-index entry with no roster entry and no log record: `commitRemoved`;
+ * - a logged keyholder the roster no longer shows is `entryRemoved` only when
+ *   an admin's `remove` entry names them or the caller confirmed it
  *   (`confirmedAbsent`); otherwise the plan is refused with their names;
  * - roster members the log does not list are never wrapped (`notLogged`):
  *   a rotate wraps prior keyholders only;
@@ -223,29 +253,42 @@ export function planRotation(input: PlanInput): PlanResult {
 /**
  * The same selection for a rewrap (same epoch and key). A rewrap entry has no
  * `removed` list, so a logged keyholder the roster no longer shows is held
- * back (`not_on_roster`) instead of refusing the plan; `removed` then holds
- * only urefs the log never listed, for the server-side wrap index.
+ * back (`not_on_roster`) instead of refusing the plan, and `entryRemoved` is
+ * empty; `commitRemoved` still lists orphan wrap-index entries.
  */
 export function planRewrap(input: PlanInput): PlanResult {
   return plan("rewrap", input);
 }
 
 /**
- * Urefs the log vouches for in leaked mode: named as a keyholder by an entry
- * signed by someone else, and not signed by the leaked identity `leakedIdFp`.
- * An entry naming its own signer proves nothing (anyone holding the leaked key
- * can invent an identity and sign as it), so self-naming does not count.
- * Combine the result with the urefs your device-local pins name.
+ * Urefs the log vouches for in leaked mode, by chain of trust over the APPLIED
+ * part of a verified log (a pending entry and anything after it is ignored).
+ * The roots are `pinned` (urefs your device-local pins name) and `self`; an
+ * entry vouches for the urefs it names (member or wraps) only when its signer's
+ * uref is already vouched and the signer is not the leaked identity
+ * `leakedIdFp`. Closure is iterated, so a member introduced only by the leaked
+ * identity, and anyone that member introduces, stays unvouched.
  */
 export async function vouchedUrefs(
-  log: readonly WsLogEntry[],
-  leakedIdFp: string,
+  entries: readonly WsLogEntry[],
+  log: WsLogVerification,
+  o: { leakedIdFp: string; pinned: ReadonlySet<string>; self: string },
 ): Promise<Set<string>> {
-  const out = new Set<string>();
-  for (const e of log) {
-    if ((await identityFingerprint(e.signer.idPub)) === leakedIdFp) continue;
-    const named = [e.member?.uref, ...(e.wraps ?? []).map((w) => w.uref)];
-    for (const u of named) if (u !== undefined && u !== e.signer.uref) out.add(u);
+  const out = new Set<string>([...o.pinned, o.self]);
+  if (log.state !== "verified") return out;
+  const applied = entries.slice(0, log.head.seq + 1);
+  const fps = await Promise.all(applied.map((e) => identityFingerprint(e.signer.idPub)));
+  for (let grew = true; grew; ) {
+    grew = false;
+    applied.forEach((e, k) => {
+      if (fps[k] === o.leakedIdFp || !out.has(e.signer.uref)) return;
+      for (const u of [e.member?.uref, ...(e.wraps ?? []).map((w) => w.uref)]) {
+        if (u !== undefined && !out.has(u)) {
+          out.add(u);
+          grew = true;
+        }
+      }
+    });
   }
   return out;
 }

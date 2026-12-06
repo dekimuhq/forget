@@ -94,6 +94,8 @@ export type WsLogErrorCode =
   | "bad_genesis"
   | "bad_migrated"
   | "bad_bind"
+  /** One identity bound under two different urefs in one log. */
+  | "idfp_reused"
   | "bad_rotate"
   | "bad_remove"
   | "bad_rewrap"
@@ -519,20 +521,34 @@ export async function createWsLogEntry(
 
 // ── Verification ──────────────────────────────────────────────────
 
+/** An identity your own chain says this one replaced after a leaked-phrase re-key. */
+export interface WsLogLeakedPredecessor {
+  idFp: string;
+  /**
+   * The last log seq at which the replaced identity may legitimately have
+   * signed in THIS workspace: set it to the head seq this device observed when
+   * it re-keyed, or when it first opened the workspace afterwards. An entry the
+   * replaced identity signs after it is `superseded_signer`. Whoever holds the
+   * leaked phrase can keep signing as the old identity, so this bound is what
+   * stops them extending the log.
+   */
+  freezeSeq: number;
+}
+
 /** Your own identity, for the home rules. */
 export interface WsLogSelf {
   identity: IdentityKey;
   /** `homes` of your verified identity chain (verifyIdentity). */
   homes: readonly string[];
   /**
-   * idFps of identities your own verified chain says this one replaced after a
-   * leaked-phrase re-key (verifyIdentity's `leakedPredecessor`). Entries signed
-   * by one of them count as yours, and a rotate signed by your current identity
-   * may take over a keyholder record that names one. Whether to pass it is the
-   * caller's call: it rests on evidence the log cannot check (see
-   * IdStatement.leakedPredecessor).
+   * Identities your own verified chain says this one replaced after a
+   * leaked-phrase re-key (verifyIdentity's `leakedPredecessor`). Entries they
+   * signed up to `freezeSeq` count as yours, and a rotate signed by your
+   * current identity may take over a keyholder record that names one. Whether
+   * to pass it is the caller's call: it rests on evidence the log cannot check
+   * (see IdStatement.leakedPredecessor).
    */
-  leakedPredecessors?: readonly string[];
+  leakedPredecessors?: readonly WsLogLeakedPredecessor[];
 }
 
 /** What this device last verified of the log. */
@@ -617,14 +633,24 @@ export interface WsLogMember {
   userId: string | null;
   /** Bound identity: the only one that may sign. */
   idFp: string | null;
+  /**
+   * False when `idFp` rests on a bind this verifier could not check because it
+   * holds no MAC key for a retired epoch. Treat such a member like first
+   * contact. True when there is no `idFp` to prove.
+   */
+  idFpProven: boolean;
   /** The idFp an unproven bind named. */
   claimedIdFp: string | null;
   encKid: string;
   wrapHash: string;
   /** seq of the entry that last changed this record. */
   sinceSeq: number;
+  /** The epoch of this member's last logged wrap. */
+  wrapEpoch: number;
+  /** The keyring epochs that wrap carries, newest first. */
+  wrapKeyringEpochs: number[];
   status: WsMemberStatus;
-  /** A rotate or rewrap left this member out of its wraps: they hold an older wrap and may not sign. */
+  /** A rotate or rewrap left this member out of its wraps: they hold an older wrap and may not sign (except a rotate). */
   held: boolean;
   /** An admin's `remove` entry names this member: they may not sign, and a rotate drops them. */
   removed: boolean;
@@ -638,13 +664,16 @@ export interface WsLogEpoch {
   wskCommit: string | null;
   /** seq of the entry that started it. */
   seq: number;
+  /** The `at` of the rotate that retired this epoch; null while it is current. */
+  retiredAt: string | null;
 }
 
 /**
  * A rotate signed by a keyholder's new identity after a leaked-phrase re-key
  * whose content is not applied yet: the device must accept the new idFp for
- * that member first. Nothing from this entry onward is reflected in the
- * verification, and the device holds its own writes meanwhile.
+ * that member first. The rotate itself passed every other check. Nothing from
+ * this entry onward is reflected in the verification, and the device holds its
+ * own writes meanwhile.
  */
 export interface WsLogPending {
   seq: number;
@@ -663,8 +692,10 @@ export type WsLogVerification =
   | {
       state: "verified";
       wsId: string;
-      /** The last entry of the log, applied or pending. */
+      /** The last APPLIED entry: the one to pin. */
       head: WsLogPin;
+      /** The last entry of the log as served, applied or pending. Never pin this. */
+      servedHead: WsLogPin;
       /** The current epoch (of the last applied entry). */
       epoch: number;
       wsPubKid: string;
@@ -686,10 +717,23 @@ interface Holder extends WsLogMemberRecord {
   sinceSeq: number;
   held: boolean;
   removed: boolean;
+  /** False when idFp rests on a bind this verifier could not check. */
+  proven: boolean;
+  wrapEpoch: number;
+  wrapKeyring: number[];
 }
 
-function holderOf(rec: WsLogMemberRecord, sinceSeq: number): Holder {
-  return { ...rec, claimedIdFp: null, sinceSeq, held: false, removed: false };
+function holderOf(
+  rec: WsLogMemberRecord,
+  sinceSeq: number,
+  wrapEpoch: number,
+  wrapKeyring: readonly number[],
+  proven = true,
+): Holder {
+  return {
+    ...rec, claimedIdFp: null, sinceSeq, held: false, removed: false, proven,
+    wrapEpoch, wrapKeyring: [...wrapKeyring],
+  };
 }
 
 function checkHistory(
@@ -725,17 +769,27 @@ function checkHistory(
  * workspace key kid and epoch never change and `rotate`, `remove` and `rewrap`
  * entries are refused (`rotate_not_allowed`).
  *
+ * Writers: set `wskCommit` on `genesis` and `migrated` whenever the workspace
+ * has a `wsk`. A log whose entry 0 has none is treated as generation 1 for that
+ * epoch (no secret is checkable, the key-derived MAC key applies) until a
+ * `rewrap` records one.
+ *
  * Member keys (the D8 rule): a member's idFp is only ever set by genesis,
  * migrated, add (all signed by a keyholder) or a `bind` whose `kp` verifies
  * under the epoch's MAC key. A `bind` without a checkable proof is recorded as a claim
  * (`unproven`) and gives its holder no signing rights; a verifier without the key
- * that meets a later entry signed by such a holder throws `bind_unverifiable`
- * (not the hostile-log code), since it cannot tell yet. The MAC key is
+ * that meets a later entry signed by such a holder in the current epoch throws
+ * `bind_unverifiable` (not the hostile-log code), since it cannot tell yet. A bind
+ * in an epoch a later rotate retired, which this verifier holds no MAC key for,
+ * cannot be checked at all: the member is recorded with that idFp and
+ * `idFpProven: false`, and keeps signing rights. The MAC key is
  * selected by epoch: `mac` (generation 1, from the private key) while the
  * current epoch has no `wskCommit`, `macV2` (from `wsk`) once it has one.
+ * One identity is never bound under two urefs (`idfp_reused`).
  *
  * Member keys: any entry that would change a member's bound idFp, or name an
- * idFp the device's history for that member contradicts, throws
+ * idFp the device's history for that member contradicts (a rotate or rewrap
+ * restating it included), throws
  * `member_key_changed` with the entry's seq and the new idFp; the caller
  * accepts per workspace by adding `{ idFp, fromSeq: seq }` to
  * `idHist[userId]`. A wrap replaced through `add` with the same bound idFp and
@@ -750,21 +804,26 @@ function checkHistory(
  * - `rotate` starts epoch n+1 (gapless from 0), with a new workspace key, a
  *   `wskCommit`, and wraps for prior keyholders only. Every keyholder of the
  *   previous state is accounted for exactly once: wrapped, `heldBack` (keeps
- *   the old wrap and may not sign until re-granted by an `add`) or `removed`
- *   (a uref the signer drops, which needs no account lookup). `keyringEpochs`
- *   must be the previous epoch followed by the previous keyring: an epoch only
- *   leaves a keyring through a `rewrap`.
+ *   the old wrap and may not sign, except a rotate, until re-granted by an
+ *   `add`) or `removed` (a uref the signer drops, which needs no account
+ *   lookup). `keyringEpochs` is any strictly descending subset of the older
+ *   epochs, so a member left behind by a bad rotation can counter-rotate from
+ *   the keys it holds. The log cannot tell an admin from another keyholder:
+ *   who may sign a `remove` or drop members is enforced where the entry is
+ *   committed.
  * - `remove` ends one member's signing authority at its seq (the next rotate
  *   drops them).
  * - `rewrap` keeps the epoch and key, may record the epoch's first `wskCommit`
  *   (a generation-1 epoch moving to `wsk`) but never change a recorded one, and
- *   may shrink the keyring.
+ *   may shrink the keyring, never grow it.
  * - Leaked-phrase identity continuity: a rotate signed by a NEW identity of an
  *   existing keyholder uref is accepted only when `leakedFrom` (or, for your
  *   own identity, `self.leakedPredecessors`) says the new idFp replaced the
- *   recorded one. For a co-member it is returned as `pending` until this
- *   device's history accepts the new idFp; entries signed by the replaced
- *   identity after it are refused.
+ *   recorded one. For a co-member it is returned as `pending` once it passed
+ *   every other check, until this device's history accepts the new idFp.
+ *   While pending, later entries must still be signed by a keyholder of the
+ *   applied state or by the pending identity, never by the replaced one; `head`
+ *   is the last applied entry and `servedHead` the last entry served.
  *
  * Rollback and forks: with `pin`, a log shorter than `pin.seq` is
  * `log_rollback` and a different entry at `pin.seq` is `log_fork`.
@@ -800,12 +859,18 @@ export async function verifyWsLog(
     }
     leakedFrom.set(fp, from);
   }
-  const selfPreds = new Set<string>();
-  for (const fp of self?.leakedPredecessors ?? []) {
-    if (typeof fp !== "string" || !B64U_32.test(fp)) fail("malformed", "leakedPredecessors");
-    selfPreds.add(fp);
+  /** idFp of your replaced identity → the last seq it may have signed. */
+  const selfPreds = new Map<string, number>();
+  for (const p of self?.leakedPredecessors ?? []) {
+    if (
+      typeof p?.idFp !== "string" || !B64U_32.test(p.idFp) ||
+      !Number.isSafeInteger(p.freezeSeq) || p.freezeSeq < 0
+    ) {
+      fail("malformed", "leakedPredecessors");
+    }
+    selfPreds.set(p.idFp, p.freezeSeq);
   }
-  const selfFps = new Set<string>(self ? [self.identity.idFp, ...selfPreds] : []);
+  const selfFps = new Set<string>(self ? [self.identity.idFp, ...selfPreds.keys()] : []);
   const allowRotate = opts.allowRotate === true;
   const macV2: readonly WorkspaceMacKey[] =
     opts.macV2 == null ? [] : Array.isArray(opts.macV2) ? (opts.macV2 as WorkspaceMacKey[]) : [opts.macV2 as WorkspaceMacKey];
@@ -828,6 +893,8 @@ export async function verifyWsLog(
     fail("bad_genesis", `entry 0 is ${first.type}`);
   }
   if (isHome && !selfFps.has(signerFps[0]!)) fail("home_foreign_genesis");
+  /** The newest epoch any rotate in the log starts: older epochs are retired. */
+  const lastEpoch = entries.reduce((m, e) => (e.type === "rotate" ? Math.max(m, e.epoch) : m), first.epoch);
 
   const urefToUser = new Map<string, string>();
   for (const [userId, uref] of Object.entries(opts.urefs ?? {})) {
@@ -869,15 +936,22 @@ export async function verifyWsLog(
   };
 
   const state = new Map<string, Holder>();
+  /** One identity under two urefs would let a removal of one leave the other signing. */
+  const claimFp = (uref: string, idFp: string, seq: number): void => {
+    for (const h of state.values()) {
+      if (h.uref !== uref && h.idFp === idFp) fail("idfp_reused", `seq ${seq}`, { seq, uref });
+    }
+  };
   let v2only = false;
   // The epoch in force after the last applied entry.
   const cur = { epoch: first.epoch, kid: first.wsPubKid, commit: first.wskCommit ?? null };
   const epochs: WsLogEpoch[] = [
-    { epoch: first.epoch, wsPubKid: first.wsPubKid, wskCommit: first.wskCommit ?? null, seq: 0 },
+    { epoch: first.epoch, wsPubKid: first.wsPubKid, wskCommit: first.wskCommit ?? null, seq: 0, retiredAt: null },
   ];
   let keyring: number[] = [];
   let pending: WsLogPending | null = null;
   let applying = true;
+  let appliedSeq = 0;
   /** idFp → seq of the entry that replaced it inside this log (a leaked-phrase succession). */
   const replacedAt = new Map<string, number>();
   /** The MAC key for the current epoch: generation 2 once a commitment is recorded, else generation 1. */
@@ -889,31 +963,47 @@ export async function verifyWsLog(
         : null;
   const hashes: string[] = [];
 
-  /** Shared checks of the wraps a rotate or rewrap writes; returns the urefs it wrapped. */
+  /**
+   * Shared checks of the wraps a rotate or rewrap writes. A held-back member may
+   * sign a rotate (a counter-rotation) and then holds its own new wrap. Returns
+   * whether each wrapped uref's identity is proven.
+   */
   const checkWrapSet = (
     e: WsLogEntry,
     bad: "bad_rotate" | "bad_rewrap",
     holders: readonly Holder[],
     signerFp: string,
-  ): void => {
+    succeeds: boolean,
+  ): Map<string, boolean> => {
     const byUref = new Map(holders.map((h) => [h.uref, h]));
     const wraps = e.wraps!;
     const wrapped = new Set(wraps.map((w) => w.uref));
     const held = new Set(e.heldBack!);
     const dropped = new Set(e.removed ?? []);
+    const proven = new Map<string, boolean>();
     if (!wrapped.has(e.signer.uref)) fail(bad, "signer holds no new wrap");
     for (const w of wraps) {
       const h = byUref.get(w.uref);
-      if (!h || h.held || h.removed) fail("wraps_non_keyholder", `seq ${e.seq}`, { seq: e.seq, uref: w.uref });
+      const selfCounter = w.uref === e.signer.uref && h?.held === true && e.type === "rotate";
+      if (!h || h.removed || (h.held && !selfCounter)) {
+        fail("wraps_non_keyholder", `seq ${e.seq}`, { seq: e.seq, uref: w.uref });
+      }
       // An identity is only ever changed through add/bind, or by the signer's own
       // leaked-phrase succession (checked by the caller): the wrap set restates it.
       const expected = w.uref === e.signer.uref ? signerFp : h.idFp;
+      let ok = proven.get(w.uref) ?? h.proven;
       if (w.idFp !== expected) {
-        // A holder this verifier could not prove (no key for the epoch) is not hostile by itself.
+        // An unproven claim a rotate restates: the signer vouches for it, but it stays unproven.
         if (h.claimedIdFp !== null && h.claimedIdFp === w.idFp && !macNow()) {
-          fail("bind_unverifiable", `seq ${e.seq}`, { seq: e.seq, uref: w.uref });
+          if (e.type !== "rotate") fail("bind_unverifiable", `seq ${e.seq}`, { seq: e.seq, uref: w.uref });
+          ok = false;
+        } else {
+          fail(bad, "wrap names another identity", { seq: e.seq, uref: w.uref });
         }
-        fail(bad, "wrap names another identity", { seq: e.seq, uref: w.uref });
+      }
+      proven.set(w.uref, ok);
+      if (w.idFp !== null && !(succeeds && w.uref === e.signer.uref)) {
+        gateKey(w.uref, w.idFp, e.seq, h.idFp);
       }
     }
     for (const u of held) {
@@ -930,6 +1020,32 @@ export async function verifyWsLog(
         fail(bad, "keyholder not accounted for", { seq: e.seq, uref: h.uref });
       }
     }
+    return proven;
+  };
+
+  /** Every check of a rotate; throws, or returns the state it would produce. */
+  const validateRotate = (e: WsLogEntry, i: number, signerFp: string, succeedsFp: string | null) => {
+    if (first.epoch !== 0) fail("epoch_gap", "log does not start at epoch 0");
+    if (e.epoch !== cur.epoch + 1) fail("epoch_gap", `seq ${i}`);
+    if (epochs.some((x) => x.wsPubKid === e.wsPubKid)) fail("bad_rotate", "workspace key reused");
+    const holders = [...state.values()];
+    const proven = checkWrapSet(e, "bad_rotate", holders, signerFp, succeedsFp !== null);
+    if (succeedsFp !== null) {
+      for (const h of holders) {
+        if (h.uref !== e.signer.uref && h.idFp === signerFp) fail("idfp_reused", `seq ${i}`, { seq: i });
+      }
+    }
+    // Any strictly descending subset of the older epochs (the shape check made it descending).
+    if (e.keyringEpochs!.some((n) => n >= e.epoch || !epochs.some((x) => x.epoch === n))) {
+      fail("bad_rotate", "keyring names an epoch the log does not have");
+    }
+    const held = new Set(e.heldBack!);
+    const dropped = new Set(e.removed!);
+    const kept = holders
+      .filter((h) => !h.removed && !dropped.has(h.uref) && held.has(h.uref))
+      .map((h) => ({ ...h, held: true }));
+    const wrapsOut = e.wraps!.map((w) => holderOf(w, i, e.epoch, e.keyringEpochs!, proven.get(w.uref) ?? true));
+    return { kept, wrapsOut };
   };
 
   for (let i = 0; i < entries.length; i++) {
@@ -959,6 +1075,8 @@ export async function verifyWsLog(
     }
     const frozenAt = frozen.get(signerFp);
     if (frozenAt !== undefined && i > frozenAt) fail("superseded_signer", `seq ${i}`);
+    const replacedFreeze = selfPreds.get(signerFp);
+    if (replacedFreeze !== undefined && i > replacedFreeze) fail("superseded_signer", `seq ${i} (replaced identity)`);
 
     // Home: entry 0 is yours, and nobody else is ever named.
     if (isHome) {
@@ -973,14 +1091,27 @@ export async function verifyWsLog(
       if (e.type === "add") fail("home_ws_second_keyholder", `add at ${i}`);
     }
 
-    // Signer authority. After a pending entry the log is only chained and signed:
-    // what it means depends on a decision this device has not made.
+    // Signer authority. After a pending entry the log is only chained and signed,
+    // and its signers must still be keyholders of the applied state or the
+    // pending identity: what an entry means depends on a decision this device has
+    // not made, who may write it does not.
     let succeedsFp: string | null = null;
-    if (i > 0 && applying) {
+    let becomesPending = false;
+    if (i > 0 && !applying) {
+      const holder = state.get(e.signer.uref);
+      if (signerFp === pending!.predecessorIdFp || replacedAt.has(signerFp)) {
+        fail("superseded_signer", `seq ${i} (identity replaced)`);
+      }
+      const isPendingId = signerFp === pending!.idFp && e.signer.uref === pending!.uref;
+      if (holder?.removed && holder.idFp === signerFp) fail("superseded_signer", `seq ${i} (removed)`);
+      const keyholder =
+        !!holder && !holder.removed && holder.idFp === signerFp && (!holder.held || e.type === "rotate");
+      if (!isPendingId && !keyholder) fail("signer_not_keyholder", `seq ${i}`);
+    } else if (i > 0) {
       const holder = state.get(e.signer.uref);
       if (replacedAt.has(signerFp)) fail("superseded_signer", `seq ${i} (identity replaced)`);
       if (holder?.removed) fail("superseded_signer", `seq ${i} (removed)`);
-      if (holder?.held) fail("signer_not_keyholder", `seq ${i} (held back)`);
+      if (holder?.held && e.type !== "rotate") fail("signer_not_keyholder", `seq ${i} (held back)`);
       if (!holder || holder.idFp !== signerFp) {
         // A bind this verifier cannot check is not hostile by itself: say so.
         if (holder && !macNow() && holder.claimedIdFp === signerFp) fail("bind_unverifiable", `seq ${i}`);
@@ -988,7 +1119,12 @@ export async function verifyWsLog(
         const named = holder?.idFp != null && leakedFrom.get(signerFp) === holder.idFp;
         if (e.type === "rotate" && holder && holder.idFp !== null && (ownSucc || named)) {
           succeedsFp = holder.idFp;
-          if (!ownSucc && trustedAt(userOf(e.signer.uref), i) !== signerFp) {
+          // Every content check runs before a prompt can be raised: an invalid rotate is refused.
+          if (!ownSucc) {
+            validateRotate(e, i, signerFp, succeedsFp);
+            becomesPending = trustedAt(userOf(e.signer.uref), i) !== signerFp;
+          }
+          if (becomesPending) {
             pending = {
               seq: i, type: "rotate", uref: e.signer.uref, userId: userOf(e.signer.uref),
               idFp: signerFp, predecessorIdFp: holder.idFp,
@@ -1003,12 +1139,13 @@ export async function verifyWsLog(
 
     const sinceSeq = i;
     if (applying) {
+      const wkr = (): [number, number[]] => [cur.epoch, keyring];
       switch (e.type) {
         case "genesis": {
           const m = e.member!;
           if (m.uref !== e.signer.uref || m.idFp !== signerFp) fail("bad_genesis", "member is not the signer");
           gateKey(m.uref, signerFp, i, null);
-          state.set(m.uref, holderOf(m, sinceSeq));
+          state.set(m.uref, holderOf(m, sinceSeq, cur.epoch, []));
           break;
         }
         case "migrated": {
@@ -1016,9 +1153,11 @@ export async function verifyWsLog(
           if (new Set(wraps.map((w) => w.uref)).size !== wraps.length) fail("bad_migrated", "duplicate holder");
           const own = wraps.find((w) => w.uref === e.signer.uref);
           if (!own || own.idFp !== signerFp) fail("bad_migrated", "signer is not listed with its identity");
+          const fps = wraps.map((w) => w.idFp).filter((f): f is string => f !== null);
+          if (new Set(fps).size !== fps.length) fail("idfp_reused", "migrated");
           for (const w of wraps) {
             if (w.idFp !== null) gateKey(w.uref, w.idFp, i, null);
-            state.set(w.uref, holderOf(w, sinceSeq));
+            state.set(w.uref, holderOf(w, sinceSeq, cur.epoch, []));
           }
           break;
         }
@@ -1043,8 +1182,11 @@ export async function verifyWsLog(
               }
             }
           }
-          if (m.idFp !== null) gateKey(m.uref, m.idFp, i, prior?.idFp ?? null);
-          state.set(m.uref, holderOf(m, sinceSeq));
+          if (m.idFp !== null) {
+            gateKey(m.uref, m.idFp, i, prior?.idFp ?? null);
+            claimFp(m.uref, m.idFp, i);
+          }
+          state.set(m.uref, holderOf(m, sinceSeq, ...wkr()));
           break;
         }
         case "bind": {
@@ -1072,7 +1214,13 @@ export async function verifyWsLog(
               toBuffer(proofBytes(e)),
             ));
           if (proven) {
-            state.set(m.uref, { ...prior, idFp: newFp, claimedIdFp: newFp, sinceSeq });
+            claimFp(m.uref, newFp, i);
+            state.set(m.uref, { ...prior, idFp: newFp, claimedIdFp: newFp, sinceSeq, proven: true });
+          } else if (key === null && cur.epoch < lastEpoch && (prior.idFp === null || prior.idFp === newFp)) {
+            // The epoch is retired and this verifier holds no key for it: the proof cannot be
+            // checked, so the identity is recorded, unproven, rather than blocking an honest log.
+            claimFp(m.uref, newFp, i);
+            state.set(m.uref, { ...prior, idFp: newFp, claimedIdFp: newFp, sinceSeq, proven: false });
           } else if (prior.idFp === null) {
             state.set(m.uref, { ...prior, claimedIdFp: newFp, sinceSeq });
           }
@@ -1089,31 +1237,16 @@ export async function verifyWsLog(
           break;
         }
         case "rotate": {
-          if (first.epoch !== 0) fail("epoch_gap", "log does not start at epoch 0");
-          if (e.epoch !== cur.epoch + 1) fail("epoch_gap", `seq ${i}`);
-          if (epochs.some((x) => x.wsPubKid === e.wsPubKid)) fail("bad_rotate", "workspace key reused");
-          const holders = [...state.values()];
-          checkWrapSet(e, "bad_rotate", holders, signerFp);
-          const expectedKeyring = [cur.epoch, ...keyring];
-          if (
-            e.keyringEpochs!.length !== expectedKeyring.length ||
-            e.keyringEpochs!.some((n, k) => n !== expectedKeyring[k])
-          ) {
-            fail("bad_rotate", "keyring epochs differ from the previous epoch and keyring");
-          }
-          const held = new Set(e.heldBack!);
-          const dropped = new Set(e.removed!);
-          const kept = holders
-            .filter((h) => !h.removed && !dropped.has(h.uref) && held.has(h.uref))
-            .map((h) => ({ ...h, held: true }));
+          const { kept, wrapsOut } = validateRotate(e, i, signerFp, succeedsFp);
           state.clear();
           for (const h of kept) state.set(h.uref, h);
-          for (const w of e.wraps!) state.set(w.uref, holderOf(w, sinceSeq));
+          for (const h of wrapsOut) state.set(h.uref, h);
           if (succeedsFp !== null) replacedAt.set(succeedsFp, i);
+          epochs[epochs.length - 1]!.retiredAt = e.at;
           cur.epoch = e.epoch;
           cur.kid = e.wsPubKid;
           cur.commit = e.wskCommit!;
-          epochs.push({ epoch: e.epoch, wsPubKid: e.wsPubKid, wskCommit: e.wskCommit!, seq: i });
+          epochs.push({ epoch: e.epoch, wsPubKid: e.wsPubKid, wskCommit: e.wskCommit!, seq: i, retiredAt: null });
           keyring = [...e.keyringEpochs!];
           break;
         }
@@ -1122,7 +1255,7 @@ export async function verifyWsLog(
             fail("bad_rewrap", "recorded wsk commitment changed");
           }
           const holders = [...state.values()];
-          checkWrapSet(e, "bad_rewrap", holders, signerFp);
+          const proven = checkWrapSet(e, "bad_rewrap", holders, signerFp, false);
           if (e.keyringEpochs!.some((n) => !keyring.includes(n))) {
             fail("bad_rewrap", "keyring gains an epoch");
           }
@@ -1131,7 +1264,7 @@ export async function verifyWsLog(
           for (const h of holders) {
             const w = byUref.get(h.uref);
             if (h.removed) continue;
-            if (w) state.set(h.uref, holderOf(w, sinceSeq));
+            if (w) state.set(h.uref, holderOf(w, sinceSeq, cur.epoch, e.keyringEpochs!, proven.get(h.uref) ?? true));
             else if (held.has(h.uref)) state.set(h.uref, { ...h, held: true });
           }
           cur.commit = e.wskCommit!;
@@ -1140,6 +1273,7 @@ export async function verifyWsLog(
           break;
         }
       }
+      if (applying) appliedSeq = i;
     }
     hashes.push(await wsLogEntryHash(e));
   }
@@ -1168,7 +1302,7 @@ export async function verifyWsLog(
     const userId = userOf(h.uref);
     let status: WsMemberStatus;
     if (h.idFp !== null) {
-      status = trustedAt(userId, headSeq) === h.idFp ? "pinned" : "first_contact";
+      status = trustedAt(userId, appliedSeq) === h.idFp ? "pinned" : "first_contact";
     } else {
       status = h.claimedIdFp !== null ? "unproven" : "unbound";
     }
@@ -1176,10 +1310,13 @@ export async function verifyWsLog(
       uref: h.uref,
       userId,
       idFp: h.idFp,
+      idFpProven: h.idFp === null ? true : h.proven,
       claimedIdFp: h.claimedIdFp,
       encKid: h.encKid,
       wrapHash: h.wrapHash,
       sinceSeq: h.sinceSeq,
+      wrapEpoch: h.wrapEpoch,
+      wrapKeyringEpochs: [...h.wrapKeyring],
       status,
       held: h.held,
       removed: h.removed,
@@ -1189,7 +1326,8 @@ export async function verifyWsLog(
   return {
     state: "verified",
     wsId,
-    head: { seq: headSeq, headHash: hashes[headSeq]! },
+    head: { seq: appliedSeq, headHash: hashes[appliedSeq]! },
+    servedHead: { seq: headSeq, headHash: hashes[headSeq]! },
     epoch: cur.epoch,
     wsPubKid: cur.kid,
     v2only,

@@ -70,6 +70,7 @@ export type {
   WsLogVerification,
   WsLogEpoch,
   WsLogPending,
+  WsLogLeakedPredecessor,
   CreateWsLogEntryInput,
 } from "./wslog.js";
 

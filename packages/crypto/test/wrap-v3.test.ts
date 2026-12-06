@@ -37,7 +37,7 @@ describe("wrap v3 codec", () => {
     kid1 = await computeKidForKey(b.publicKey);
   }, 60_000);
 
-  const v3 = (): string =>
+  const v3 = (): Promise<string> =>
     encodeWorkspaceWrapV3({
       cur: { epoch: 2, priv: priv1, wsk: wskOf(2) },
       keyring: [
@@ -47,7 +47,7 @@ describe("wrap v3 codec", () => {
     });
 
   it("round-trips a keyring of wsk-only and priv-bearing entries", async () => {
-    const d = await decodeWorkspaceWrapV3(v3());
+    const d = await decodeWorkspaceWrapV3(await v3());
     expect(d.form).toBe("v3");
     expect(d.cur.epoch).toBe(2);
     expect(d.cur.kid).toBe(kid1);
@@ -60,7 +60,7 @@ describe("wrap v3 codec", () => {
 
   it("a keyring entry may carry priv only (a generation-1 epoch)", async () => {
     const d = await decodeWorkspaceWrapV3(
-      encodeWorkspaceWrapV3({
+      await encodeWorkspaceWrapV3({
         cur: { epoch: 1, priv: priv1, wsk: wskOf(1) },
         keyring: [{ epoch: 0, kid: kid0, priv: priv0 }],
       }),
@@ -79,13 +79,14 @@ describe("wrap v3 codec", () => {
 
   it("requireWsk refuses a bare PKCS8, so a replayed generation-1 wrap is not silently accepted", async () => {
     await expect(decodeWorkspaceWrapV3(priv0, { requireWsk: true })).rejects.toThrow("no wsk");
-    await expect(decodeWorkspaceWrapV3(v3(), { requireWsk: true })).resolves.toBeTruthy();
+    await expect(decodeWorkspaceWrapV3(await v3(), { requireWsk: true })).resolves.toBeTruthy();
   });
 
-  it("decodeWorkspaceWrap behaves as before: legacy forms read, a v3 plaintext is refused", () => {
+  it("decodeWorkspaceWrap behaves as before: legacy forms read, a v3 plaintext is refused", async () => {
+    const plain = await v3();
     expect(decodeWorkspaceWrap(priv0)).toEqual({ priv: priv0 });
     expect(decodeWorkspaceWrap(encodeWorkspaceWrap(priv0, wskOf(3))).wsk).toEqual(wskOf(3));
-    expect(() => decodeWorkspaceWrap(v3())).toThrow("malformed workspace wrap");
+    expect(() => decodeWorkspaceWrap(plain)).toThrow("malformed workspace wrap");
   });
 
   it("kidOfPrivatePkcs8 names the key's kid and refuses junk", async () => {
@@ -95,7 +96,7 @@ describe("wrap v3 codec", () => {
   });
 
   it("a keyring entry whose kid is not its priv's kid is refused (control: the right kid decodes)", async () => {
-    const good = JSON.parse(v3()) as { keyring: Array<{ kid: string }> };
+    const good = JSON.parse(await v3()) as { keyring: Array<{ kid: string }> };
     await expect(decodeWorkspaceWrapV3(JSON.stringify(good))).resolves.toBeTruthy();
     good.keyring[1]!.kid = kid1;
     await expect(decodeWorkspaceWrapV3(JSON.stringify(good))).rejects.toBeInstanceOf(
@@ -104,7 +105,8 @@ describe("wrap v3 codec", () => {
   });
 
   it("refuses malformed v3 shapes", async () => {
-    const base = JSON.parse(v3()) as Record<string, any>;
+    const text = await v3();
+    const base = JSON.parse(text) as Record<string, any>;
     const variant = (f: (o: Record<string, any>) => void): string => {
       const o = structuredClone(base);
       f(o);
@@ -125,7 +127,7 @@ describe("wrap v3 codec", () => {
       "unknown entry key": variant((o) => (o.keyring[0].extra = 1)),
       "wrong version": variant((o) => (o.v = 4)),
       "json array": "[]",
-      "truncated": v3().slice(0, 40),
+      "truncated": text.slice(0, 40),
     };
     for (const [name, text] of Object.entries(cases)) {
       await expect(decodeWorkspaceWrapV3(text), name).rejects.toThrow();
@@ -136,11 +138,11 @@ describe("wrap v3 codec", () => {
     const many = (n: number, withPriv: boolean): string =>
       JSON.stringify({
         v: 3,
-        cur: { epoch: n, priv: priv1, wsk: toBase64Url(wskOf(1)) },
+        cur: { epoch: n, priv: priv1, wsk: toBase64Url(wskOf(200)) },
         keyring: Array.from({ length: n }, (_, k) => ({
           epoch: n - 1 - k,
           kid: kid0,
-          wsk: toBase64Url(wskOf(1)),
+          wsk: toBase64Url(wskOf(k + 1)),
           ...(withPriv ? { priv: priv0 } : {}),
         })),
       });
@@ -149,13 +151,17 @@ describe("wrap v3 codec", () => {
     await expect(decodeWorkspaceWrapV3(many(WRAP_PRIV_HARD_CAP, true))).resolves.toBeTruthy();
   }, 60_000);
 
-  it("the encoder refuses what the decoder would", () => {
-    expect(() =>
+  it("the encoder refuses what the decoder would", async () => {
+    await expect(
       encodeWorkspaceWrapV3({ cur: { epoch: 1, priv: priv1, wsk: wskOf(1) }, keyring: [{ epoch: 1, kid: kid0, wsk: wskOf(0) }] }),
-    ).toThrow("malformed");
-    expect(() =>
+    ).rejects.toThrow("malformed");
+    await expect(
       encodeWorkspaceWrapV3({ cur: { epoch: 1, priv: priv1, wsk: new Uint8Array(5) }, keyring: [] }),
-    ).toThrow("32 bytes");
+    ).rejects.toThrow("32 bytes");
+    // A keyring entry naming another key's kid is refused at encode, as at decode.
+    await expect(
+      encodeWorkspaceWrapV3({ cur: { epoch: 1, priv: priv1, wsk: wskOf(1) }, keyring: [{ epoch: 0, kid: kid1, priv: priv0 }] }),
+    ).rejects.toBeInstanceOf(VaultKeyMismatchError);
   });
 });
 
@@ -198,22 +204,33 @@ describe("rotateWorkspaceWrap caps", () => {
     expect(privCount(ok)).toBe(WRAP_PRIV_SOFT_CAP + 1);
   });
 
-  it("drops priv from the oldest entry whose inbound census is clear (and has a wsk)", () => {
+  it("drops priv only from the epochs the caller names, and only where a wsk stays", () => {
     const w = wrapAt(8, () => true);
-    const out = rotateWorkspaceWrap(w, next(9), { inboundClear: new Set([3, 0]) });
+    // Nothing is dropped on its own: without a list the soft cap refuses.
+    expect(() => rotateWorkspaceWrap(w, next(9))).toThrow(expect.objectContaining({ code: "soft_cap" }));
+    const out = rotateWorkspaceWrap(w, next(9), { dropPrivEpochs: [0] });
     expect(privCount(out)).toBe(WRAP_PRIV_SOFT_CAP);
     expect(out.keyring.find((k) => k.epoch === 0)!.priv).toBeUndefined();
     expect(out.keyring.find((k) => k.epoch === 3)!.priv).toBe("PRIV3");
     // Its wsk stays: that is all a member blob needs.
     expect(out.keyring.find((k) => k.epoch === 0)!.wsk).toEqual(wskOf(0));
+    // The demoted current epoch may be named too.
+    expect(rotateWorkspaceWrap(w, next(9), { dropPrivEpochs: [8] }).keyring[0]!.priv).toBeUndefined();
+    // Not droppable: an unknown epoch, the new current epoch, one already without priv.
+    for (const bad of [42, 9]) {
+      expect(() => rotateWorkspaceWrap(w, next(9), { dropPrivEpochs: [bad] })).toThrow(expect.objectContaining({ code: "bad_drop" }));
+    }
+    expect(() => rotateWorkspaceWrap(wrapAt(8, (e) => e !== 2), next(9), { dropPrivEpochs: [2] })).toThrow(
+      expect.objectContaining({ code: "bad_drop" }),
+    );
   });
 
   it("a generation-1 entry (priv, no wsk) never loses its priv", () => {
     const w = wrapAt(8, () => true);
     w.keyring[7] = entry(0, true, false);
     expect(() =>
-      rotateWorkspaceWrap(w, next(9), { inboundClear: new Set([0]) }),
-    ).toThrow(expect.objectContaining({ code: "soft_cap" }));
+      rotateWorkspaceWrap(w, next(9), { dropPrivEpochs: [0] }),
+    ).toThrow(expect.objectContaining({ code: "bad_drop" }));
   });
 
   it("an urgent rotation may exceed the soft cap up to 16 priv entries, no further", () => {
@@ -260,5 +277,66 @@ describe("wskCommit", () => {
     await expect(wskCommit("", kidLike(1), wskOf(1))).rejects.toThrow();
     await expect(wskCommit("ws", "short", wskOf(1))).rejects.toThrow();
     await expect(wskCommit("ws", kidLike(1), new Uint8Array(31))).rejects.toThrow();
+  });
+});
+
+describe("wrap v3 hardening", () => {
+  let priv0: string;
+  let priv1: string;
+  let kid0: string;
+  let small: string;
+
+  beforeAll(async () => {
+    const [a, b, c] = await Promise.all([
+      generateKeypair(),
+      generateKeypair(),
+      crypto.subtle.generateKey(
+        { name: "RSA-OAEP", modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: "SHA-256" },
+        true,
+        ["encrypt", "decrypt"],
+      ),
+    ]);
+    priv0 = await exportPrivateKeyPkcs8(a.privateKey);
+    priv1 = await exportPrivateKeyPkcs8(b.privateKey);
+    kid0 = await computeKidForKey(a.publicKey);
+    small = await exportPrivateKeyPkcs8(c.privateKey);
+  }, 60_000);
+
+  it("a wsk reused across epochs is refused: decode, encode and rotate (control: distinct secrets pass)", async () => {
+    const dup = {
+      cur: { epoch: 1, priv: priv1, wsk: wskOf(5) },
+      keyring: [{ epoch: 0, kid: kid0, wsk: wskOf(5), priv: priv0 }],
+    };
+    await expect(encodeWorkspaceWrapV3(dup)).rejects.toThrow("malformed");
+    const ok = await encodeWorkspaceWrapV3({ ...dup, keyring: [{ ...dup.keyring[0]!, wsk: wskOf(6) }] });
+    const text = JSON.parse(ok) as { cur: { wsk: string } };
+    const forged = JSON.stringify({ ...JSON.parse(ok), keyring: [{ ...JSON.parse(ok).keyring[0], wsk: text.cur.wsk }] });
+    await expect(decodeWorkspaceWrapV3(forged)).rejects.toThrow("malformed");
+    await expect(decodeWorkspaceWrapV3(ok)).resolves.toBeTruthy();
+    const prev = await decodeWorkspaceWrapV3(encodeWorkspaceWrap(priv0, wskOf(5)));
+    expect(() => rotateWorkspaceWrap(prev, { epoch: 1, priv: priv1, wsk: wskOf(5) })).toThrow(
+      expect.objectContaining({ code: "wsk_reuse" }),
+    );
+    expect(rotateWorkspaceWrap(prev, { epoch: 1, priv: priv1, wsk: wskOf(6) }).cur.epoch).toBe(1);
+  });
+
+  it("a PKCS8 that is not a 4096-bit RSA key is refused at decode and encode (control: a 4096-bit key passes)", async () => {
+    await expect(kidOfPrivatePkcs8(small)).rejects.toBeInstanceOf(VaultKeyMismatchError);
+    expect(await kidOfPrivatePkcs8(priv0)).toBe(kid0);
+    await expect(decodeWorkspaceWrapV3(small)).rejects.toBeInstanceOf(VaultKeyMismatchError);
+    await expect(decodeWorkspaceWrapV3(encodeWorkspaceWrap(small, wskOf(1)))).rejects.toBeInstanceOf(VaultKeyMismatchError);
+    await expect(
+      encodeWorkspaceWrapV3({ cur: { epoch: 1, priv: small, wsk: wskOf(1) }, keyring: [] }),
+    ).rejects.toBeInstanceOf(VaultKeyMismatchError);
+    await expect(
+      encodeWorkspaceWrapV3({ cur: { epoch: 1, priv: priv1, wsk: wskOf(1) }, keyring: [{ epoch: 0, kid: kid0, priv: small }] }),
+    ).rejects.toBeInstanceOf(VaultKeyMismatchError);
+  });
+
+  it("wskCommit refuses a wsId that is not well-formed UTF-16 (control: a well-formed non-ASCII id passes)", async () => {
+    await expect(wskCommit("ws\uD800", kidLike(1), wskOf(1))).rejects.toThrow("well-formed");
+    await expect(wskCommit("\uDC00ws", kidLike(1), wskOf(1))).rejects.toThrow("well-formed");
+    await expect(wskCommit("", kidLike(1), wskOf(1))).rejects.toThrow();
+    await expect(wskCommit("ws_é😀", kidLike(1), wskOf(1))).resolves.toMatch(/^[A-Za-z0-9_-]{43}$/);
   });
 });

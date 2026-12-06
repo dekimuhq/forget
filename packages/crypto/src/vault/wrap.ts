@@ -113,6 +113,7 @@ export interface DecodedWorkspaceWrap {
 
 const B64U_RE = /^[A-Za-z0-9_-]*$/;
 const KID_RE = /^[A-Za-z0-9_-]{22}$/;
+const RSA_MODULUS_BITS = 4096;
 
 function canonicalWsk(s: unknown): Uint8Array {
   if (typeof s !== "string" || !B64U_RE.test(s)) throw new Error("malformed workspace wrap");
@@ -126,7 +127,12 @@ function canonicalWsk(s: unknown): Uint8Array {
   return b;
 }
 
-/** kid of the public key that belongs to a base64url PKCS8 workspace private key. Throws on a key that does not import. */
+/**
+ * kid of the public key that belongs to a base64url PKCS8 workspace private key.
+ * Throws VaultKeyMismatchError on a key that does not import or whose RSA
+ * modulus is not 4096 bits (every workspace key is generated at that size; a
+ * smaller one would weaken the wraps and inbound blobs it protects).
+ */
 export async function kidOfPrivatePkcs8(priv: string): Promise<string> {
   if (typeof priv !== "string" || priv === "" || !B64U_RE.test(priv)) {
     throw new VaultKeyMismatchError("workspace private key is malformed");
@@ -143,7 +149,23 @@ export async function kidOfPrivatePkcs8(priv: string): Promise<string> {
   } catch {
     throw new VaultKeyMismatchError("workspace private key is malformed");
   }
+  if ((key.algorithm as RsaHashedKeyAlgorithm).modulusLength !== RSA_MODULUS_BITS) {
+    throw new VaultKeyMismatchError("workspace private key is not a 4096-bit RSA key");
+  }
   return computeKidForKey(await derivePublicKeyFromPrivate(key));
+}
+
+function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
+  return a.length === b.length && a.every((x, i) => x === b[i]);
+}
+
+/** True when two epochs of one wrap carry the same `wsk`: a reused secret would let an old epoch's holder open a newer epoch's data. */
+function hasWskReuse(w: {
+  cur: { wsk?: Uint8Array };
+  keyring: readonly { wsk?: Uint8Array }[];
+}): boolean {
+  const all = [w.cur.wsk, ...w.keyring.map((k) => k.wsk)].filter((x): x is Uint8Array => x !== undefined);
+  return all.some((a, i) => all.some((b, j) => i < j && sameBytes(a, b)));
 }
 
 function checkShape(w: {
@@ -169,6 +191,7 @@ function checkShape(w: {
     }
   }
   if (withPriv > WRAP_PRIV_HARD_CAP) bad();
+  if (hasWskReuse(w as { cur: { wsk?: Uint8Array }; keyring: readonly WorkspaceKeyringEntry[] })) bad();
 }
 
 /**
@@ -176,13 +199,20 @@ function checkShape(w: {
  * `{v:3, cur:{epoch,priv,wsk}, keyring:[{epoch,kid,wsk?,priv?}…]}`, newest
  * epoch first. The plaintext is JSON, so it can never be mistaken for a bare
  * PKCS8; it carries the number 3 where the earlier JSON form carries "wk2".
- * Shape and caps are checked here; each keyring `kid` against its `priv` is
- * checked by decodeWorkspaceWrapV3.
+ * Shape, caps, distinct secrets, 4096-bit keys and each keyring `kid` against
+ * its `priv` are checked here, so a wrap the decoder would refuse is never
+ * produced.
  */
-export function encodeWorkspaceWrapV3(w: WorkspaceWrapV3): string {
+export async function encodeWorkspaceWrapV3(w: WorkspaceWrapV3): Promise<string> {
   if (w.cur.wsk.length !== WSK_BYTES) throw new Error(`wsk must be ${WSK_BYTES} bytes`);
   if (typeof w.cur.priv !== "string" || w.cur.priv === "") throw new Error("malformed workspace wrap");
   checkShape(w);
+  await kidOfPrivatePkcs8(w.cur.priv);
+  for (const k of w.keyring) {
+    if (k.priv !== undefined && (await kidOfPrivatePkcs8(k.priv)) !== k.kid) {
+      throw new VaultKeyMismatchError("workspace wrap keyring kid does not match its private key");
+    }
+  }
   return JSON.stringify({
     v: 3,
     cur: { epoch: w.cur.epoch, priv: w.cur.priv, wsk: toBase64Url(w.cur.wsk) },
@@ -270,15 +300,25 @@ export async function decodeWorkspaceWrapV3(
   return { cur: { ...cur, kid: await kidOfPrivatePkcs8(cur.priv) }, keyring, form: "v3" };
 }
 
+function isWellFormedString(s: string): boolean {
+  return !/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(s);
+}
+
 /**
  * The commitment a key log records for an epoch's secret:
  * base64url(SHA-256("dekimu/wsk-commit/v1|" + wsId + "|" + wsPubKid + "|" + wsk)),
- * with `wsk` appended as its 32 raw bytes after the final separator. A client
+ * with `wsk` appended as its 32 raw bytes after the final separator (not as
+ * text): the hashed message is the UTF-8 of "dekimu/wsk-commit/v1|ws_test|" +
+ * kid + "|" followed by the 32 bytes. Vector: wsId "ws_test", kid = 16 bytes of
+ * 0x05 (base64url), wsk = 32 bytes of 0x09 gives
+ * 4lTVMMU3rqOljIS9EgZ5yuKbM7wsOJ92s2P7wP-tDP0. A client
  * that unwraps a `wsk` compares it with the logged commitment before use, so a
  * keyholder cannot hand different members different secrets for one epoch.
  */
 export async function wskCommit(wsId: string, wsPubKid: string, wsk: Uint8Array): Promise<string> {
-  if (typeof wsId !== "string" || wsId === "") throw new Error("wsId must be a non-empty string");
+  if (typeof wsId !== "string" || wsId === "" || !isWellFormedString(wsId)) {
+    throw new Error("wsId must be a non-empty, well-formed string");
+  }
   if (typeof wsPubKid !== "string" || !KID_RE.test(wsPubKid)) throw new Error("wsPubKid must be a 22-character kid");
   if (!(wsk instanceof Uint8Array) || wsk.length !== WSK_BYTES) throw new Error(`wsk must be ${WSK_BYTES} bytes`);
   const head = new TextEncoder().encode(`${WSK_COMMIT_PREFIX}${wsId}|${wsPubKid}|`);
@@ -288,7 +328,7 @@ export async function wskCommit(wsId: string, wsPubKid: string, wsk: Uint8Array)
   return toBase64Url(new Uint8Array(await crypto.subtle.digest("SHA-256", toBuffer(msg))));
 }
 
-export type WrapCapCode = "hard_cap" | "soft_cap" | "priv_cap" | "epoch_gap";
+export type WrapCapCode = "hard_cap" | "soft_cap" | "priv_cap" | "epoch_gap" | "wsk_reuse" | "bad_drop";
 
 /** A rotation cannot fit the wrap's size limits. `hard_cap` is for an administrator to resolve. */
 export class WrapCapError extends Error {
@@ -301,17 +341,23 @@ export class WrapCapError extends Error {
 export interface RotateWrapOptions {
   /** The rotation clears a pending removal: the soft private-key cap then never refuses it. */
   clearsRotationDue?: boolean;
-  /** Epochs whose inbound census is zero: their `priv` may be dropped to make room. */
-  inboundClear?: ReadonlySet<number>;
+  /**
+   * Epochs whose `priv` to drop from the new wrap. The caller asserts that no
+   * inbound blob and no member blob whose data key derives from that private key
+   * remains under the epoch; this function cannot know. Each named epoch must be
+   * a keyring entry (the demoted current epoch included) that carries a `wsk`
+   * and a `priv`; anything else is `bad_drop`.
+   */
+  dropPrivEpochs?: readonly number[];
 }
 
 /**
  * The wrap for epoch n+1: the old `cur` becomes the newest keyring entry (with
- * its `priv`), `next` becomes `cur`. Caps (spec: soft 8 / hard 16 entries with
- * `priv`, 64 entries in all): when too many entries carry `priv`, the oldest
- * entry that has a `wsk` and a clear inbound census loses its `priv`; a
- * rotation that clears a pending removal then goes on up to 16 such entries,
- * any other is refused (`soft_cap`). More than 64 entries is `hard_cap`.
+ * its `priv`), `next` becomes `cur`. `priv` is dropped only from the epochs
+ * `dropPrivEpochs` names. Caps: more than 8 entries with `priv` is refused
+ * (`soft_cap`) unless the rotation clears a pending removal, which may go up to
+ * 16 (`priv_cap` beyond); more than 64 entries is `hard_cap`. The new `wsk`
+ * must differ from every earlier one (`wsk_reuse`).
  */
 export function rotateWorkspaceWrap(
   prev: { cur: WorkspaceWrapCurrent & { kid: string }; keyring: readonly WorkspaceKeyringEntry[] },
@@ -328,12 +374,15 @@ export function rotateWorkspaceWrap(
   };
   const keyring = [former, ...prev.keyring].map((k) => ({ ...k }));
   if (keyring.length > WRAP_KEYRING_MAX) throw new WrapCapError("hard_cap");
-  const withPriv = (): number => keyring.filter((k) => k.priv !== undefined).length;
-  for (let i = keyring.length - 1; i >= 0 && withPriv() > WRAP_PRIV_SOFT_CAP; i--) {
-    const k = keyring[i]!;
-    if (k.priv !== undefined && k.wsk !== undefined && opts.inboundClear?.has(k.epoch)) delete k.priv;
+  if (hasWskReuse({ cur: { wsk: next.wsk }, keyring })) throw new WrapCapError("wsk_reuse");
+  for (const epoch of opts.dropPrivEpochs ?? []) {
+    const k = keyring.find((x) => x.epoch === epoch);
+    if (!k || k.wsk === undefined || k.priv === undefined) {
+      throw new WrapCapError("bad_drop", `epoch ${epoch} has no priv to drop, or no wsk to keep`);
+    }
+    delete k.priv;
   }
-  const n = withPriv();
+  const n = keyring.filter((k) => k.priv !== undefined).length;
   if (n > WRAP_PRIV_HARD_CAP) throw new WrapCapError("priv_cap");
   if (n > WRAP_PRIV_SOFT_CAP && !opts.clearsRotationDue) throw new WrapCapError("soft_cap");
   return { cur: { epoch: next.epoch, priv: next.priv, wsk: next.wsk }, keyring };

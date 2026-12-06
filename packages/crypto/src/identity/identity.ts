@@ -54,8 +54,10 @@ export interface IdStatement {
   /** Only at seq 0, after a re-key that was not caused by a leaked phrase. */
   succession?: IdSuccession;
   /**
-   * Only at seq 0, after a re-key caused by a leaked phrase: the idFp of the
-   * identity this one replaces. No succession signature is possible then (the
+   * After a re-key caused by a leaked phrase: the idFp of the identity this one
+   * replaces. Seq 0 carries it and every later statement of the chain repeats
+   * it unchanged (a verifier sees only a member's head statement). No
+   * succession signature is possible then (the
    * old identity derives from the leaked key), so this is a claim, not a proof:
    * the user's own devices accept it on other evidence, and a co-member treats
    * the change as a new identity that needs the usual acceptance.
@@ -196,7 +198,7 @@ function parseStatement(raw: unknown): IdStatement {
     if (typeof s.leakedPredecessor !== "string" || !B64U_32.test(s.leakedPredecessor)) {
       fail("malformed", "leakedPredecessor");
     }
-    if (s.seq !== 0 || s.succession !== undefined) fail("malformed", "leakedPredecessor placement");
+    if (s.succession !== undefined) fail("malformed", "leakedPredecessor with succession");
   }
   if (typeof s.at !== "string" || s.at === "" || s.at.length > 64 || !isWellFormed(s.at)) {
     fail("malformed", "at");
@@ -329,13 +331,20 @@ export async function createIdStatement(
   }
   if (seq >= ID_CHAIN_MAX) fail("too_long");
   if (input.leakedPredecessor !== undefined) {
-    if (prev !== null) fail("malformed", "leakedPredecessor after seq 0");
     if (succession !== undefined) fail("malformed", "leakedPredecessor with succession");
     if (input.leakedPredecessor === identity.idFp) fail("malformed", "leakedPredecessor is this identity");
   }
   if (succession !== undefined && succession.fromIdPub === identity.idPub) {
     fail("bad_succession", "succession from the same identity");
   }
+  // A chain that names a leaked predecessor repeats it in every statement; one that does not never gains it.
+  const inherited = prev !== null ? prev.leakedPredecessor : undefined;
+  if (prev !== null && input.leakedPredecessor !== inherited) {
+    if (input.leakedPredecessor !== undefined || inherited === undefined) {
+      fail("malformed", "leakedPredecessor differs from the chain's");
+    }
+  }
+  const leakedPredecessor = input.leakedPredecessor ?? inherited;
   const stmt: IdStatement = {
     v: ID_STMT_VERSION,
     seq,
@@ -347,7 +356,7 @@ export async function createIdStatement(
     ...(succession !== undefined
       ? { succession: { fromIdPub: succession.fromIdPub, sig: succession.sig } }
       : {}),
-    ...(input.leakedPredecessor !== undefined ? { leakedPredecessor: input.leakedPredecessor } : {}),
+    ...(leakedPredecessor !== undefined ? { leakedPredecessor } : {}),
     at: input.at ?? new Date().toISOString(),
     sig: "",
   };
@@ -462,6 +471,9 @@ export async function verifyIdentity(
       const p = stmts[i - 1]!;
       if (s.prev !== (await idStatementHash(p))) fail("not_contiguous", `prev at ${i}`);
       if (s.succession) fail("bad_succession", "succession after seq 0");
+      if (s.leakedPredecessor !== stmts[0]!.leakedPredecessor) {
+        fail("malformed", `leakedPredecessor differs from stmt0 at ${i}`);
+      }
       if (p.homes.some((h) => !s.homes.includes(h))) fail("homes_shrank", `seq ${i}`);
     }
   }
@@ -484,7 +496,7 @@ export async function verifyIdentity(
     headHash: await idStatementHash(head),
     homes: [...head.homes],
     succeededFrom,
-    leakedPredecessor: stmts[0]!.leakedPredecessor ?? null,
+    leakedPredecessor: head.leakedPredecessor ?? null,
   };
 }
 
