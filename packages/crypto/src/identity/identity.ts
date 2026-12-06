@@ -53,6 +53,16 @@ export interface IdStatement {
   homes: string[];
   /** Only at seq 0, after a re-key that was not caused by a leaked phrase. */
   succession?: IdSuccession;
+  /**
+   * After a re-key caused by a leaked phrase: the idFp of the identity this one
+   * replaces. Seq 0 carries it and every later statement of the chain repeats
+   * it unchanged (a verifier sees only a member's head statement). No
+   * succession signature is possible then (the
+   * old identity derives from the leaked key), so this is a claim, not a proof:
+   * the user's own devices accept it on other evidence, and a co-member treats
+   * the change as a new identity that needs the usual acceptance.
+   */
+  leakedPredecessor?: string;
   /** ISO 8601 time, informational. */
   at: string;
   /** Ed25519 by `idPub` over JCS(statement with sig: null). */
@@ -149,7 +159,7 @@ function checkHomes(homes: unknown): string[] {
 }
 
 const STMT_KEYS = new Set([
-  "v", "seq", "prev", "userId", "idPub", "encKid", "homes", "succession", "at", "sig",
+  "v", "seq", "prev", "userId", "idPub", "encKid", "homes", "succession", "leakedPredecessor", "at", "sig",
 ]);
 
 /** Shape check of a statement that came from storage. Signatures are checked elsewhere. */
@@ -183,6 +193,12 @@ function parseStatement(raw: unknown): IdStatement {
     ) {
       fail("malformed", "succession");
     }
+  }
+  if (s.leakedPredecessor !== undefined) {
+    if (typeof s.leakedPredecessor !== "string" || !B64U_32.test(s.leakedPredecessor)) {
+      fail("malformed", "leakedPredecessor");
+    }
+    if (s.succession !== undefined) fail("malformed", "leakedPredecessor with succession");
   }
   if (typeof s.at !== "string" || s.at === "" || s.at.length > 64 || !isWellFormed(s.at)) {
     fail("malformed", "at");
@@ -288,6 +304,8 @@ export interface CreateIdStatementInput {
   homes: string[];
   /** stmt0 after a re-key only (signSuccession). */
   succession?: IdSuccession;
+  /** stmt0 after a re-key caused by a leaked phrase: the idFp of the replaced identity. Not with `succession`. */
+  leakedPredecessor?: string;
   /** Defaults to now. */
   at?: string;
 }
@@ -312,9 +330,21 @@ export async function createIdStatement(
     prevHash = await idStatementHash(p);
   }
   if (seq >= ID_CHAIN_MAX) fail("too_long");
+  if (input.leakedPredecessor !== undefined) {
+    if (succession !== undefined) fail("malformed", "leakedPredecessor with succession");
+    if (input.leakedPredecessor === identity.idFp) fail("malformed", "leakedPredecessor is this identity");
+  }
   if (succession !== undefined && succession.fromIdPub === identity.idPub) {
     fail("bad_succession", "succession from the same identity");
   }
+  // A chain that names a leaked predecessor repeats it in every statement; one that does not never gains it.
+  const inherited = prev !== null ? prev.leakedPredecessor : undefined;
+  if (prev !== null && input.leakedPredecessor !== inherited) {
+    if (input.leakedPredecessor !== undefined || inherited === undefined) {
+      fail("malformed", "leakedPredecessor differs from the chain's");
+    }
+  }
+  const leakedPredecessor = input.leakedPredecessor ?? inherited;
   const stmt: IdStatement = {
     v: ID_STMT_VERSION,
     seq,
@@ -326,6 +356,7 @@ export async function createIdStatement(
     ...(succession !== undefined
       ? { succession: { fromIdPub: succession.fromIdPub, sig: succession.sig } }
       : {}),
+    ...(leakedPredecessor !== undefined ? { leakedPredecessor } : {}),
     at: input.at ?? new Date().toISOString(),
     sig: "",
   };
@@ -368,6 +399,8 @@ export type IdentityVerification =
       homes: string[];
       /** The identity this one succeeded at a re-key, when stmt0 links one. */
       succeededFrom: { idPub: string; idFp: string } | null;
+      /** idFp named by stmt0's `leakedPredecessor` (a leaked-phrase re-key), else null. */
+      leakedPredecessor: string | null;
     };
 
 /**
@@ -438,6 +471,9 @@ export async function verifyIdentity(
       const p = stmts[i - 1]!;
       if (s.prev !== (await idStatementHash(p))) fail("not_contiguous", `prev at ${i}`);
       if (s.succession) fail("bad_succession", "succession after seq 0");
+      if (s.leakedPredecessor !== stmts[0]!.leakedPredecessor) {
+        fail("malformed", `leakedPredecessor differs from stmt0 at ${i}`);
+      }
       if (p.homes.some((h) => !s.homes.includes(h))) fail("homes_shrank", `seq ${i}`);
     }
   }
@@ -460,6 +496,7 @@ export async function verifyIdentity(
     headHash: await idStatementHash(head),
     homes: [...head.homes],
     succeededFrom,
+    leakedPredecessor: head.leakedPredecessor ?? null,
   };
 }
 
@@ -506,6 +543,12 @@ export interface MemberStatementVerification {
   stmtSeq: number;
   headHash: string;
   change: MemberIdentityChange;
+  /**
+   * The idFp this statement says it replaces after a leaked-phrase re-key, or
+   * null. A claim by the new identity: it never turns `change` into
+   * "succeeded"; a co-member who sees it still accepts the change explicitly.
+   */
+  leakedPredecessor: string | null;
 }
 
 /**
@@ -571,5 +614,12 @@ export async function verifyMemberStatement(
   } else {
     change = succeededFromPin ? "succeeded" : "changed";
   }
-  return { idPub: s.idPub, idFp, stmtSeq: s.seq, headHash, change };
+  return {
+    idPub: s.idPub,
+    idFp,
+    stmtSeq: s.seq,
+    headHash,
+    change,
+    leakedPredecessor: s.leakedPredecessor ?? null,
+  };
 }
