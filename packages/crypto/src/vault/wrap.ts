@@ -338,8 +338,9 @@ export interface CommittedWorkspaceSecret {
 }
 
 async function checkCommittedSecret(m: CommittedWorkspaceSecret, wsId: string, kid: string): Promise<Uint8Array> {
-  // Copied before the await, so what was checked is what gets used.
-  const wsk = m.wsk instanceof Uint8Array ? m.wsk.slice() : m.wsk;
+  // Copied before the await, so what was checked is what gets used. Not
+  // `.slice()`: on a Node Buffer that returns a view of the same bytes.
+  const wsk = m.wsk instanceof Uint8Array ? new Uint8Array(m.wsk) : m.wsk;
   const expected = m.wskCommit;
   if (typeof expected !== "string" || (await wskCommit(wsId, kid, wsk)) !== expected) {
     throw new VaultKeyMismatchError("workspace secret does not match the key log's commitment");

@@ -73,8 +73,11 @@ describe("keys for an epoch that kept only its secret", () => {
     },
   );
 
-  it("uses the bytes it checked even if the caller changes the buffer meanwhile", async () => {
-    const buf = wsk.slice();
+  it.each([
+    ["Uint8Array", () => wsk.slice()],
+    ["Buffer", () => Buffer.from(wsk)],
+  ])("uses the bytes it checked even if the caller changes the %s meanwhile", async (_n, make) => {
+    const buf = make();
     const pending = deriveCommittedWorkspaceDataKey({ wsk: buf, wskCommit: commit }, wsId, kid);
     buf.fill(0);
     const written = await encryptBlob("s", await pending, ctx());
