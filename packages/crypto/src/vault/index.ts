@@ -80,6 +80,8 @@ export {
   rotateWorkspaceWrap,
   kidOfPrivatePkcs8,
   wskCommit,
+  deriveCommittedWorkspaceDataKey,
+  deriveCommittedWorkspaceMacKey,
   WrapCapError,
   WRAP_PRIV_SOFT_CAP,
   WRAP_PRIV_HARD_CAP,
@@ -93,6 +95,7 @@ export type {
   DecodedWorkspaceWrap,
   RotateWrapOptions,
   WrapCapCode,
+  CommittedWorkspaceSecret,
 } from "./wrap.js";
 export type {
   BlobKeys,
