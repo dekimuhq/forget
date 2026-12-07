@@ -319,20 +319,8 @@ async function checkWorkspaceMaterial(
   await workspaceSecret(m.priv, wsId, kid);
 }
 
-/**
- * Generation-2 workspace data key:
- * HKDF-SHA256(ikm = wsk, salt = wsId, info = "dekimu/wdk/v2|" + kid).
- * Writes `zkv3`. `wsk` has no link to RSA, but it travels in a wrap anyone with
- * the public key can forge, so `priv` is checked here (see
- * checkWorkspaceMaterial). Throws if it fails.
- */
-export async function deriveWorkspaceDataKeyV2(
-  material: WorkspaceKeyMaterial,
-  wsId: string,
-  kid: string,
-): Promise<DataKey & { gen: 2 }> {
-  await checkWorkspaceMaterial(material, wsId, kid);
-  const wsk = material.wsk;
+/** HKDF(wsk, wsId, "dekimu/wdk/v2|" + kid). No checks: callers authenticate `wsk` first. Not exported from the package. */
+export async function wdkV2(wsk: Uint8Array, wsId: string, kid: string): Promise<DataKey & { gen: 2 }> {
   return {
     gen: 2,
     scope: `ws:${wsId}`,
@@ -341,14 +329,8 @@ export async function deriveWorkspaceDataKeyV2(
   };
 }
 
-/** Generation-2 workspace MAC key: HKDF(wsk, wsId, "dekimu/wmk/v2|" + kid) → HMAC-SHA-256. Same checks as deriveWorkspaceDataKeyV2. */
-export async function deriveWorkspaceMacKeyV2(
-  material: WorkspaceKeyMaterial,
-  wsId: string,
-  kid: string,
-): Promise<WorkspaceMacKey> {
-  await checkWorkspaceMaterial(material, wsId, kid);
-  const wsk = material.wsk;
+/** HKDF(wsk, wsId, "dekimu/wmk/v2|" + kid) → HMAC-SHA-256. Same contract as wdkV2. */
+export async function wmkV2(wsk: Uint8Array, wsId: string, kid: string): Promise<WorkspaceMacKey> {
   const enc = new TextEncoder();
   const base = await crypto.subtle.importKey("raw", toBuffer(wsk), "HKDF", false, [
     "deriveKey",
@@ -366,6 +348,32 @@ export async function deriveWorkspaceMacKeyV2(
     ["sign", "verify"],
   );
   return { wsId, kid, key };
+}
+
+/**
+ * Generation-2 workspace data key:
+ * HKDF-SHA256(ikm = wsk, salt = wsId, info = "dekimu/wdk/v2|" + kid).
+ * Writes `zkv3`. `wsk` has no link to RSA, but it travels in a wrap anyone with
+ * the public key can forge, so `priv` is checked here (see
+ * checkWorkspaceMaterial). Throws if it fails.
+ */
+export async function deriveWorkspaceDataKeyV2(
+  material: WorkspaceKeyMaterial,
+  wsId: string,
+  kid: string,
+): Promise<DataKey & { gen: 2 }> {
+  await checkWorkspaceMaterial(material, wsId, kid);
+  return wdkV2(material.wsk, wsId, kid);
+}
+
+/** Generation-2 workspace MAC key: HKDF(wsk, wsId, "dekimu/wmk/v2|" + kid) → HMAC-SHA-256. Same checks as deriveWorkspaceDataKeyV2. */
+export async function deriveWorkspaceMacKeyV2(
+  material: WorkspaceKeyMaterial,
+  wsId: string,
+  kid: string,
+): Promise<WorkspaceMacKey> {
+  await checkWorkspaceMaterial(material, wsId, kid);
+  return wmkV2(material.wsk, wsId, kid);
 }
 
 // ── AAD ───────────────────────────────────────────────────────────

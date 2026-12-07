@@ -1,11 +1,11 @@
 import { toBase64Url, fromBase64Url, toBuffer } from "./encoding.js";
-import { WSK_BYTES } from "./blob.js";
+import { WSK_BYTES, wdkV2, wmkV2, type WorkspaceMacKey } from "./blob.js";
 import {
   computeKidForKey,
   derivePublicKeyFromPrivate,
   VaultKeyMismatchError,
 } from "./keypair.js";
-import { RSA_ALGORITHM } from "./types.js";
+import { RSA_ALGORITHM, type DataKey } from "./types.js";
 
 /** Plaintext of a workspace key wrap, after unwrapping with a member key. */
 export interface WorkspaceWrapPayload {
@@ -326,6 +326,50 @@ export async function wskCommit(wsId: string, wsPubKid: string, wsk: Uint8Array)
   msg.set(head, 0);
   msg.set(wsk, head.length);
   return toBase64Url(new Uint8Array(await crypto.subtle.digest("SHA-256", toBuffer(msg))));
+}
+
+// ── Keys for an epoch whose private key was dropped ───────────────
+
+/** A keyring entry's secret with the commitment the verified key log records for that epoch. */
+export interface CommittedWorkspaceSecret {
+  wsk: Uint8Array;
+  /** `wskCommit` of this epoch in a verified log (`epochs[]` of verifyWsLog). `null` refuses. */
+  wskCommit: string | null;
+}
+
+async function checkCommittedSecret(m: CommittedWorkspaceSecret, wsId: string, kid: string): Promise<Uint8Array> {
+  // Copied before the await, so what was checked is what gets used.
+  const wsk = m.wsk instanceof Uint8Array ? m.wsk.slice() : m.wsk;
+  const expected = m.wskCommit;
+  if (typeof expected !== "string" || (await wskCommit(wsId, kid, wsk)) !== expected) {
+    throw new VaultKeyMismatchError("workspace secret does not match the key log's commitment");
+  }
+  return wsk;
+}
+
+/**
+ * The data key of deriveWorkspaceDataKeyV2 for a keyring entry that carries a
+ * `wsk` but no `priv`. With no private key to check, the only thing that tells
+ * a genuine secret from one a hostile server put in a forged wrap is the
+ * commitment, so pass it from a log verifyWsLog accepted, never from the wrap
+ * or the server. Meant for reading that epoch; write under the current one.
+ * Throws VaultKeyMismatchError.
+ */
+export async function deriveCommittedWorkspaceDataKey(
+  material: CommittedWorkspaceSecret,
+  wsId: string,
+  kid: string,
+): Promise<DataKey & { gen: 2 }> {
+  return wdkV2(await checkCommittedSecret(material, wsId, kid), wsId, kid);
+}
+
+/** The MAC key of deriveWorkspaceMacKeyV2, under the same checks as deriveCommittedWorkspaceDataKey. */
+export async function deriveCommittedWorkspaceMacKey(
+  material: CommittedWorkspaceSecret,
+  wsId: string,
+  kid: string,
+): Promise<WorkspaceMacKey> {
+  return wmkV2(await checkCommittedSecret(material, wsId, kid), wsId, kid);
 }
 
 export type WrapCapCode = "hard_cap" | "soft_cap" | "priv_cap" | "epoch_gap" | "wsk_reuse" | "bad_drop" | "kid_reuse";
