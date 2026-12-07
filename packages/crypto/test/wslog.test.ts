@@ -560,6 +560,100 @@ describe("workspace key log", () => {
     expect(wrongWs.members.find((m) => m.userId === "u_bob")!.status).toBe("unproven");
   });
 
+  // ── A new wrap for a holder bound by `bind` ─────────────────────
+
+  /** attackLog, then alice binds bob with a real proof. */
+  async function boundLog(wsId: string): Promise<WsLogEntry[]> {
+    return append(wsId, await attackLog(wsId), alice, {
+      type: "bind", member: await member(bob, "u_bob", KB, 2), mac: await wsMac(wsId),
+    });
+  }
+
+  const bobOf = (v: WsLogVerification) => verified(v).members.find((m) => m.userId === "u_bob")!;
+
+  it("an add restating a bound identity with a new wrap is read by everyone; without the MAC key it stays a claim", async () => {
+    const wsId = "ws_team";
+    const mac = await wsMac(wsId);
+    const log = await append(wsId, await boundLog(wsId), alice, {
+      type: "add", member: await member(bob, "u_bob", KB, 20),
+    });
+    const keyed = bobOf(await verifyWsLog(log, opts(wsId, { mac })));
+    expect(keyed).toMatchObject({ idFp: bob.idFp, wrapHash: await wh(20) });
+    const bare = bobOf(await verifyWsLog(log, opts(wsId)));
+    expect(bare).toMatchObject({
+      idFp: null, claimedIdFp: bob.idFp, status: "unproven", encKid: KB, wrapHash: await wh(20),
+    });
+    // Again, now onto another encryption key: still readable, still only a claim.
+    const again = await append(wsId, log, alice, { type: "add", member: await member(bob, "u_bob", KC, 21) });
+    expect(bobOf(await verifyWsLog(again, opts(wsId, { mac })))).toMatchObject({ idFp: bob.idFp, encKid: KC });
+    expect(bobOf(await verifyWsLog(again, opts(wsId)))).toMatchObject({ idFp: null, claimedIdFp: bob.idFp, encKid: KC });
+    // The claim gives no signing rights to a verifier that cannot check it.
+    const signed = await append(wsId, again, bob, { type: "v2only" });
+    verified(await verifyWsLog(signed, opts(wsId, { mac })));
+    await expectWsError(verifyWsLog(signed, opts(wsId)), "bind_unverifiable");
+  });
+
+  it("only the claimed identity may be restated, and a new wrap is still required", async () => {
+    const wsId = "ws_team";
+    const mac = await wsMac(wsId);
+    const log = await boundLog(wsId);
+    const other = await append(wsId, log, alice, { type: "add", member: await member(srv, "u_bob", KB, 20) });
+    await expectWsError(verifyWsLog(other, opts(wsId)), "member_key_changed");
+    await expectWsError(verifyWsLog(other, opts(wsId, { mac })), "member_key_changed");
+    const same = await append(wsId, log, alice, { type: "add", member: await member(bob, "u_bob", KB, 2) });
+    await expectWsError(verifyWsLog(same, opts(wsId)), "duplicate_add");
+    await expectWsError(verifyWsLog(same, opts(wsId, { mac })), "duplicate_add");
+    // A device whose history says otherwise still prompts.
+    const restated = await append(wsId, log, alice, { type: "add", member: await member(bob, "u_bob", KB, 20) });
+    const idHist = { u_bob: [{ idFp: bobNew.idFp, fromSeq: 0 }] };
+    await expectWsError(verifyWsLog(restated, opts(wsId, { idHist })), "member_key_changed");
+  });
+
+  it("a claim with no proof, or with a proof a keyed verifier rejects, is not upgraded by an add", async () => {
+    const wsId = "ws_team";
+    const mac = await wsMac(wsId);
+    const noKp = await append(wsId, await attackLog(wsId), alice, {
+      type: "bind", member: await member(bob, "u_bob", KB, 2),
+    });
+    const afterNoKp = await append(wsId, noKp, alice, { type: "add", member: await member(bob, "u_bob", KB, 20) });
+    await expectWsError(verifyWsLog(afterNoKp, opts(wsId)), "member_key_changed");
+    await expectWsError(verifyWsLog(afterNoKp, opts(wsId, { mac })), "member_key_changed");
+    const forged = await serverBind(wsId, await attackLog(wsId), srv, await member(srv, "u_bob", KB, 2));
+    const afterForged = await append(wsId, forged, srv, { type: "add", member: await member(srv, "u_bob", KB, 20) });
+    await expectWsError(verifyWsLog(afterForged, opts(wsId, { mac })), "member_key_changed");
+    // Without the key the forged proof cannot be judged: it remains a claim with no rights.
+    expect(bobOf(await verifyWsLog(afterForged, opts(wsId)))).toMatchObject({ idFp: null, status: "unproven" });
+  });
+
+  it("a proof this verifier already refused does not become a claim again once its key stops applying", async () => {
+    const wsId = "ws_team";
+    const mac = await wsMac(wsId);
+    let log = await serverBind(wsId, await attackLog(wsId), srv, await member(srv, "u_bob", KB, 2));
+    // The rewrap records a commitment, so the key that judged the bind no longer applies.
+    log = [...log, await mk(srv, {
+      wsId, log, type: "rewrap", wskCommit: "A".repeat(43), keyringEpochs: [],
+      wraps: [await member(alice, "u_alice", KA, 31), await member(srv, "u_srv", KS, 32)],
+      heldBack: [urefMaps[wsId]!.u_bob!],
+    })];
+    log = await append(wsId, log, srv, { type: "add", member: await member(srv, "u_bob", KB, 20) });
+    await expectWsError(verifyWsLog(log, opts(wsId, { mac, allowRotate: true })), "member_key_changed");
+    // A verifier that never had a key cannot tell: still only a claim.
+    expect(bobOf(await verifyWsLog(log, opts(wsId, { allowRotate: true })))).toMatchObject({ idFp: null });
+  });
+
+  it("another identity claimed for your own entry is still refused when you cannot check it", async () => {
+    const wsId = "ws_team";
+    const forged = await serverBind(wsId, await attackLog(wsId), srv, await member(srv, "u_bob", KB, 2));
+    const log = await append(wsId, forged, srv, { type: "add", member: await member(srv, "u_bob", KB, 20) });
+    const self = { identity: bob, homes: [] };
+    await expectWsError(verifyWsLog(log, opts(wsId, { self })), "member_key_changed");
+    // Your own identity restated is the honest case.
+    const mine = await append(wsId, await boundLog(wsId), alice, {
+      type: "add", member: await member(bob, "u_bob", KB, 20),
+    });
+    expect(bobOf(await verifyWsLog(mine, opts(wsId, { self })))).toMatchObject({ claimedIdFp: bob.idFp });
+  });
+
   it("a bind for someone with another wrap, or for a non-keyholder, is refused", async () => {
     const wsId = "ws_team";
     const log = await attackLog(wsId);

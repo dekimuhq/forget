@@ -719,7 +719,7 @@ interface Holder extends WsLogMemberRecord {
   removed: boolean;
   /** False when idFp rests on a bind this verifier could not check. */
   proven: boolean;
-  /** `claimedIdFp` came from a bind that carried a well-formed `kp` (so a verifier with the key could judge it). */
+  /** `claimedIdFp` came from a bind with a well-formed `kp` that this verifier had no key to judge. */
   claimKp: boolean;
   wrapEpoch: number;
   wrapKeyring: number[];
@@ -799,7 +799,10 @@ function checkHistory(
  * `member_key_changed` with the entry's seq and the new idFp; the caller
  * accepts per workspace by adding `{ idFp, fromSeq: seq }` to
  * `idHist[userId]`. A wrap replaced through `add` with the same bound idFp and
- * a new encKid needs no acceptance. A `bind` naming an encKid other than the
+ * a new encKid needs no acceptance. That holds for an identity bound by a `bind`
+ * too: a verifier that cannot check that bind still holds it as a claim, and an
+ * `add` restating the claimed idFp moves the claim to the new wrap (it stays
+ * `unproven`, with no signing rights). A `bind` naming an encKid other than the
  * recorded wrap's is always refused and cannot be accepted: replace the wrap
  * with an `add`. An `add` that changes or removes a keyholder's identity is
  * accepted the same way as a changed idFp. A holder under YOUR uref carrying
@@ -1217,6 +1220,28 @@ async function verifyCore(
             // member here, which is how it is accepted.
             if (prior.idFp !== m.idFp) {
               const trusted = trustedAt(userOf(m.uref), i);
+              // A new wrap for a holder whose identity this verifier knows only as
+              // the claim of a bind it cannot check: the claim carries over to the
+              // new wrap and gains nothing.
+              if (
+                trusted === undefined &&
+                prior.idFp === null &&
+                prior.claimKp &&
+                prior.claimedIdFp === m.idFp &&
+                macNow() === null &&
+                // Never another identity on your own entry.
+                (m.uref !== selfUref || selfFps.has(m.idFp!))
+              ) {
+                if (prior.encKid === m.encKid && prior.wrapHash === m.wrapHash) {
+                  fail("duplicate_add", `seq ${i}`);
+                }
+                state.set(m.uref, {
+                  ...holderOf({ ...m, idFp: null }, sinceSeq, ...wkr()),
+                  claimedIdFp: prior.claimedIdFp,
+                  claimKp: true,
+                });
+                break;
+              }
               if (m.idFp === null || trusted !== m.idFp) {
                 fail("member_key_changed", "add changes a keyholder's identity", {
                   seq: i, uref: m.uref, userId: userOf(m.uref), idFp: m.idFp,
@@ -1267,7 +1292,8 @@ async function verifyCore(
             claimFp(m.uref, newFp, i);
             state.set(m.uref, { ...prior, idFp: newFp, claimedIdFp: newFp, sinceSeq, proven: false });
           } else if (prior.idFp === null) {
-            state.set(m.uref, { ...prior, claimedIdFp: newFp, sinceSeq, claimKp: e.kp !== undefined });
+            // Only a proof this verifier could not judge may be taken up later.
+            state.set(m.uref, { ...prior, claimedIdFp: newFp, sinceSeq, claimKp: e.kp !== undefined && key === null });
           }
           break;
         }
