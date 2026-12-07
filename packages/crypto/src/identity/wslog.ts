@@ -587,7 +587,12 @@ export interface VerifyWsLogOptions {
   idHist?: Readonly<Record<string, readonly IdHistoryItem[]>> | null;
   /**
    * idFp → last log seq at which entries signed by it are still honoured. Set
-   * when the device learns the identity was superseded.
+   * when the device learns the identity was superseded. The bound lifts for the
+   * entries before the first later one that vouches for a successor `idHist`
+   * lists after it: an entry the successor signs under that member's uref, or
+   * an `add` installing the successor signed by another member whose identity
+   * this device already trusts and has not frozen (or by you). Never for
+   * `self.leakedPredecessors`.
    */
   frozen?: Readonly<Record<string, number>> | null;
   /**
@@ -615,6 +620,19 @@ export interface VerifyWsLogOptions {
    * accepts the new idFp for that member (D8).
    */
   leakedFrom?: Readonly<Record<string, string>> | null;
+  /**
+   * For a verifier that keeps no identity history: apply an `add` that changes
+   * a member's identity instead of throwing `member_key_changed`. An identity
+   * another member installed this way signs only while that installer (and
+   * whoever installed theirs) stays a keyholder, and so does anyone such an
+   * identity adds or binds; a later `add` by a current keyholder renews it.
+   * Never on your own uref. Refused together with `idHist`. A grant to someone
+   * who held no record is not limited: any keyholder can do that anyway.
+   *
+   * Set it ONLY if you never trust or move a key because the log says so: any
+   * keyholder can then change who may sign.
+   */
+  followKeyholderChanges?: boolean;
 }
 
 export type WsMemberStatus =
@@ -723,6 +741,10 @@ interface Holder extends WsLogMemberRecord {
   claimKp: boolean;
   wrapEpoch: number;
   wrapKeyring: number[];
+  /** followKeyholderChanges: urefs this record's identity rests on. */
+  restsOn: readonly string[];
+  /** One of `restsOn` stopped being a keyholder: no signing until renewed. */
+  lapsed: boolean;
 }
 
 function holderOf(
@@ -734,7 +756,7 @@ function holderOf(
 ): Holder {
   return {
     ...rec, claimedIdFp: null, sinceSeq, held: false, removed: false, proven, claimKp: false,
-    wrapEpoch, wrapKeyring: [...wrapKeyring],
+    wrapEpoch, wrapKeyring: [...wrapKeyring], restsOn: [], lapsed: false,
   };
 }
 
@@ -808,6 +830,12 @@ function checkHistory(
  * accepted the same way as a changed idFp. A holder under YOUR uref carrying
  * another idFp is `member_key_changed` too, when id's `urefs` or your own
  * entries tell this verifier which uref is yours.
+ *
+ * Your own uref (with `self`): an entry naming the identity you derived under
+ * your uref is never a change to accept. When your identity (or one your chain
+ * names as replaced) first appears in the log through another member's `add`,
+ * what your uref held before that entry is history: no acceptance, and no
+ * `signer_mismatch` for what those earlier identities signed.
  *
  * Rotations (with `allowRotate`):
  * - `rotate` starts epoch n+1 (gapless from 0), with a new workspace key, a
@@ -952,6 +980,24 @@ async function verifyCore(
     }
   }
 
+  // Where your uref's history ends: the entry in which your identity first appears,
+  // if that is another member's add. -1 when there is no such history.
+  let ownFrom = -1;
+  if (self && selfUref !== null) {
+    const j = entries.findIndex(
+      (e, k) =>
+        (e.signer.uref === selfUref && selfFps.has(signerFps[k]!)) ||
+        [e.member, ...(e.wraps ?? [])].some((m) => m?.uref === selfUref && m.idFp !== null && selfFps.has(m.idFp)),
+    );
+    if (entries[j]?.type === "add" && entries[j]!.signer.uref !== selfUref) ownFrom = j;
+  }
+  /** Naming `idFp` for `uref` at `seq` needs no acceptance: your own identity, or your uref's history. */
+  const ownKey = (uref: string, idFp: string | null, seq: number): boolean =>
+    !!self && uref === selfUref && (seq <= ownFrom || idFp === self.identity.idFp);
+  const follow = opts.followKeyholderChanges === true;
+  // A history is only matched through `urefs`, which is the server's word: never mix the two.
+  if (follow && hist.size > 0) fail("malformed", "followKeyholderChanges with idHist");
+
   const userOf = (uref: string): string | null => urefToUser.get(uref) ?? null;
   const trustedAt = (userId: string | null, seq: number): string | undefined => {
     if (userId === null) return undefined;
@@ -961,6 +1007,7 @@ async function verifyCore(
   };
   /** The D8 gate for naming `idFp` for `uref` at `seq`; `bound` is its current idFp. */
   const gateKey = (uref: string, idFp: string, seq: number, bound: string | null): void => {
+    if (ownKey(uref, idFp, seq)) return;
     const userId = userOf(uref);
     const trusted = trustedAt(userId, seq);
     const changed = bound !== null && bound !== idFp;
@@ -969,7 +1016,43 @@ async function verifyCore(
     }
   };
 
+  // A frozen identity's entries are honoured up to the first later entry that vouches
+  // for a successor this device accepts. That entry's signature covers all before it,
+  // and the loop below checks it like any other.
+  const vouchedAt = new Map<string, number>();
+  for (const [fp, at] of frozen) {
+    for (const [userId, items] of hist) {
+      const from = items.findIndex((it) => it.idFp === fp);
+      const uref = opts.urefs?.[userId];
+      if (from < 0 || uref === undefined) continue;
+      const next = new Set(items.slice(from + 1).map((it) => it.idFp));
+      next.delete(fp);
+      const j = entries.findIndex((e, k) => {
+        if (k <= at) return false;
+        const by = signerFps[k]!;
+        if (e.signer.uref === uref) return next.has(by);
+        return (
+          e.type === "add" && e.member!.uref === uref && next.has(e.member!.idFp!) && !frozen.has(by) &&
+          (by === self?.identity.idFp || trustedAt(userOf(e.signer.uref), k) === by)
+        );
+      });
+      if (j >= 0) vouchedAt.set(fp, j);
+    }
+  }
+
   const state = new Map<string, Holder>();
+  /** Records a rotate left out, so adding one again does not shed what it rested on. */
+  const gone = new Map<string, Holder>();
+  /** What a record `signer` writes for someone else rests on, when the signer's own identity is limited. */
+  const through = (signer: string): string[] => {
+    const rests = state.get(signer)?.restsOn ?? [];
+    return rests.length > 0 ? [signer, ...rests] : [];
+  };
+  const lapse = (urefs: ReadonlySet<string>): void => {
+    for (const h of state.values()) {
+      if (h.restsOn.some((u) => urefs.has(u))) state.set(h.uref, { ...h, lapsed: true });
+    }
+  };
   /** One identity under two urefs would let a removal of one leave the other signing. */
   const claimFp = (uref: string, idFp: string, seq: number): void => {
     for (const h of state.values()) {
@@ -1112,10 +1195,13 @@ async function verifyCore(
     const signerFp = signerFps[i]!;
     if (self && selfUref !== null) {
       const mine = selfFps.has(signerFp);
-      if (mine !== (e.signer.uref === selfUref)) fail("signer_mismatch", `seq ${i}`);
+      const history = !mine && i < ownFrom;
+      if (mine !== (e.signer.uref === selfUref) && !history) fail("signer_mismatch", `seq ${i}`);
     }
     const frozenAt = frozen.get(signerFp);
-    if (frozenAt !== undefined && i > frozenAt) fail("superseded_signer", `seq ${i}`);
+    if (frozenAt !== undefined && i > frozenAt && i >= (vouchedAt.get(signerFp) ?? 0)) {
+      fail("superseded_signer", `seq ${i}`);
+    }
     const replacedFreeze = selfPreds.get(signerFp);
     if (replacedFreeze !== undefined && i > replacedFreeze) fail("superseded_signer", `seq ${i} (replaced identity)`);
 
@@ -1146,13 +1232,15 @@ async function verifyCore(
       const isPendingId = signerFp === pending!.idFp && e.signer.uref === pending!.uref;
       if (holder?.removed && holder.idFp === signerFp) fail("superseded_signer", `seq ${i} (removed)`);
       const keyholder =
-        !!holder && !holder.removed && holder.idFp === signerFp && (!holder.held || e.type === "rotate");
+        !!holder && !holder.removed && !holder.lapsed && holder.idFp === signerFp &&
+        (!holder.held || e.type === "rotate");
       if (!isPendingId && !keyholder) fail("signer_not_keyholder", `seq ${i}`);
     } else if (i > 0) {
       const holder = state.get(e.signer.uref);
       if (replacedAt.has(signerFp)) fail("superseded_signer", `seq ${i} (identity replaced)`);
       if (holder?.removed) fail("superseded_signer", `seq ${i} (removed)`);
       if (holder?.held && e.type !== "rotate") fail("signer_not_keyholder", `seq ${i} (held back)`);
+      if (holder?.lapsed) fail("signer_not_keyholder", `seq ${i} (installer no longer a keyholder)`);
       if (!holder || holder.idFp !== signerFp) {
         // A bind this verifier cannot check is not hostile by itself: say so.
         if (holder && !macNow() && holder.claimKp && holder.claimedIdFp === signerFp) {
@@ -1210,6 +1298,19 @@ async function verifyCore(
           const m = e.member!;
           const prior = state.get(m.uref);
           if (prior?.removed) fail("member_removed", `seq ${i}`, { seq: i, uref: m.uref });
+          // followKeyholderChanges: a changed or already-limited identity installed by another
+          // member rests on that member, as does anything a limited member writes; one a
+          // member installs itself keeps what it rested on.
+          const was = prior ?? gone.get(m.uref);
+          const limit = !!was && (was.idFp !== m.idFp || was.restsOn.length > 0);
+          const restsOn = !follow
+            ? []
+            : m.uref === e.signer.uref
+              ? (was?.restsOn ?? [])
+              : limit || through(e.signer.uref).length > 0
+                ? [...new Set([e.signer.uref, ...(state.get(e.signer.uref)?.restsOn ?? [])])]
+                : [];
+          let followed = false;
           if (prior) {
             if (prior.idFp === m.idFp && prior.encKid === m.encKid && prior.wrapHash === m.wrapHash) {
               fail("duplicate_add", `seq ${i}`);
@@ -1239,21 +1340,25 @@ async function verifyCore(
                   ...holderOf({ ...m, idFp: null }, sinceSeq, ...wkr()),
                   claimedIdFp: prior.claimedIdFp,
                   claimKp: true,
+                  restsOn,
                 });
                 break;
               }
-              if (m.idFp === null || trusted !== m.idFp) {
-                fail("member_key_changed", "add changes a keyholder's identity", {
-                  seq: i, uref: m.uref, userId: userOf(m.uref), idFp: m.idFp,
-                });
+              if (!ownKey(m.uref, m.idFp, i) && (m.idFp === null || trusted !== m.idFp)) {
+                if (!follow || m.uref === selfUref) {
+                  fail("member_key_changed", "add changes a keyholder's identity", {
+                    seq: i, uref: m.uref, userId: userOf(m.uref), idFp: m.idFp,
+                  });
+                }
+                followed = true;
               }
             }
           }
           if (m.idFp !== null) {
-            gateKey(m.uref, m.idFp, i, prior?.idFp ?? null);
+            if (!followed) gateKey(m.uref, m.idFp, i, prior?.idFp ?? null);
             claimFp(m.uref, m.idFp, i);
           }
-          state.set(m.uref, holderOf(m, sinceSeq, ...wkr()));
+          state.set(m.uref, { ...holderOf(m, sinceSeq, ...wkr()), restsOn });
           break;
         }
         case "bind": {
@@ -1295,6 +1400,11 @@ async function verifyCore(
             // Only a proof this verifier could not judge may be taken up later.
             state.set(m.uref, { ...prior, claimedIdFp: newFp, sinceSeq, claimKp: e.kp !== undefined && key === null });
           }
+          const via = m.uref === e.signer.uref ? [] : through(e.signer.uref);
+          if (via.length > 0) {
+            const h = state.get(m.uref)!;
+            state.set(m.uref, { ...h, restsOn: [...new Set([...h.restsOn, ...via])] });
+          }
           break;
         }
         case "v2only":
@@ -1305,13 +1415,20 @@ async function verifyCore(
           if (!target || target.removed) fail("bad_remove", "not a current keyholder", { seq: i, uref: e.uref });
           if (e.uref === e.signer.uref) fail("bad_remove", "a member does not remove themselves", { seq: i });
           state.set(target.uref, { ...target, removed: true });
+          lapse(new Set([target.uref]));
           break;
         }
         case "rotate": {
           const { kept, wrapsOut } = validateRotate(e, i, signerFp, succeedsFp);
+          const before = new Map(state);
           state.clear();
           for (const h of kept) state.set(h.uref, h);
-          for (const h of wrapsOut) state.set(h.uref, h);
+          for (const h of wrapsOut) {
+            const old = before.get(h.uref)!;
+            state.set(h.uref, { ...h, restsOn: old.restsOn, lapsed: old.lapsed });
+          }
+          for (const [uref, h] of before) if (!state.has(uref)) gone.set(uref, h);
+          lapse(new Set(e.removed));
           if (succeedsFp !== null) replacedAt.set(succeedsFp, i);
           epochs[epochs.length - 1]!.retiredAt = e.at;
           cur.epoch = e.epoch;
@@ -1335,7 +1452,10 @@ async function verifyCore(
           for (const h of holders) {
             const w = byUref.get(h.uref);
             if (h.removed) continue;
-            if (w) state.set(h.uref, holderOf(w, sinceSeq, cur.epoch, e.keyringEpochs!, proven.get(h.uref) ?? true));
+            if (w) {
+              const next = holderOf(w, sinceSeq, cur.epoch, e.keyringEpochs!, proven.get(h.uref) ?? true);
+              state.set(h.uref, { ...next, restsOn: h.restsOn, lapsed: h.lapsed });
+            }
             else if (held.has(h.uref)) state.set(h.uref, { ...h, held: true });
           }
           cur.commit = e.wskCommit!;
