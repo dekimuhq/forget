@@ -236,6 +236,13 @@ describe("rekeyVault / openRetired", () => {
     expect(pdk.scope).toBe(`u:${USER}`);
   });
 
+  it("round trip: a retired entry returns the old vault key, not the current one", async () => {
+    const u1k = await unlockVault(PW1, r1.bundle);
+    const entry = (await openRetired(r1.bundle, u1k.vaultKey, USER)).get(r1.bundle.retired![0]!.kid)!;
+    expect(hex(await exportVaultKeyRaw(entry.vaultKey))).toBe(hex(k0raw));
+    expect(hex(await exportVaultKeyRaw(entry.vaultKey))).not.toBe(hex(k1raw));
+  });
+
   it("wrappedVaultKey is K_old under kwrap(K1) with the documented AAD", async () => {
     const e = r1.bundle.retired![0]!;
     const { createDecipheriv } = await import("node:crypto");

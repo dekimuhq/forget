@@ -305,6 +305,11 @@ export interface RetiredKeyAccess {
   priv: CryptoKey;
   /** Personal data key derived from the retired vault key, as derivePersonalDataKey does. */
   pdk: DataKey;
+  /**
+   * The retired vault key itself (extractable). A leaked-phrase re-key needs it
+   * once more: the identity it derived signs the workspace handover entry.
+   */
+  vaultKey: CryptoKey;
 }
 
 /**
@@ -346,7 +351,7 @@ export async function openRetired(
         throw new RetiredKeyringError("private_key_invalid");
       }
       const pdk = await derivePersonalDataKey(oldKey, userId);
-      result.set(entry.kid, { priv, pdk });
+      result.set(entry.kid, { priv, pdk, vaultKey: oldKey });
     }
   } finally {
     for (const o of entries) o.raw.fill(0);
