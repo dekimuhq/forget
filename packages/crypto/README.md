@@ -53,7 +53,29 @@ const pt = decryptFieldV2(ct, key, context); // throws FieldDecryptError on any 
 - `decryptFieldV2` never returns `""` for a failure and never passes plaintext through. Codes: `not_encrypted`, `v1_refused`, `unreadable`.
 - To migrate, pass `{ acceptV1: true }`, re-write every value as v2, then remove the option. `acceptV1` accepts `enc:v1:` values only: v1 stores an empty field as `""`, and a store may still hold unencrypted values from before, so handle `""` yourself and encrypt the rest before you switch readers.
 - v2 does not detect an older value of the same field being put back.
-- Upgrade every reader before the first v2 write. Versions before this one treat a v2 value as plaintext.
+- Upgrade every reader before the first v2 write. Versions before 1.12.0 treat a v2 value as plaintext.
+
+#### Keyrings and rotation
+
+Pass a `FieldKeyring` instead of a single key and every value names the key it was written under:
+
+```ts
+import { loadKeyring, encryptFieldV2, decryptFieldV2, rotateFieldV2 } from "@dekimuhq/crypto";
+
+const ring = loadKeyring(process.env.FIELD_ENCRYPTION_KEY!, process.env.FIELD_ENCRYPTION_KEYS_PREVIOUS ?? "");
+const ct = encryptFieldV2("ES-B12345678", ring, context); // enc:v2:<kid>:<base64>, under ring.current
+const pt = decryptFieldV2(ct, ring, context);              // the key the id names; unknown id: `unknown_key`
+const next = rotateFieldV2(ct, ring, context);             // === ct when already under ring.current
+```
+
+- The key id is `fieldKeyId(key)`, 11 characters derived from the key, and it is authenticated with the value.
+- A value written before key ids (`enc:v2:<base64>`) is tried under every key of the ring, current first. `rotateFieldV2` re-writes it with an id.
+- `rotateFieldV2` also migrates v1: pass `{ acceptV1: true, v1Key }`, where `v1Key` is the key the `enc:v1:` values are under. A v1 value carries no location, so one that was moved to another field before the backfill is re-sealed there and the move becomes permanent. If that matters, back-fill from a trusted snapshot rather than from the live store.
+- `{ requireKid: true }` refuses kid-less values (`kid_required`). Turn it on once a rotation has re-written every value, so a kid-less value put back in the store is an error.
+- Every value uses a random 96-bit nonce, so keep each key under about 2^32 encryptions (the AES-GCM limit for random nonces). Rotating to a new key resets the count.
+- A single `EncryptionKey` still writes the kid-less format, and reads a keyed value only when the id is its own. Readers before this version cannot open keyed values, so upgrade every reader before the first keyring write.
+
+Rotation: generate the new key; deploy it as current with the old one in `previous`; run `rotateFieldV2` over every value and write back the ones that changed; run it again and check that nothing changes; then drop the old key.
 
 ### Key management
 
@@ -80,12 +102,13 @@ export const decrypt = (s: string) => decryptField(s, getKey());
 - **Tampered ciphertext** — `decryptField` returns `""` rather than throwing. GCM tag mismatch is the signal; treat empty-decrypt as "the value is unrecoverable".
 - **Wrong key** — same as tampered: returns `""`.
 - **Missing prefix** — `decryptField` passes the input through unchanged. This makes the helpers safe to apply to mixed plain/encrypted reads during a backfill window.
+- **Strict mode** (off by default; off means the fail-open behaviour above: `""` on failure, plaintext passed through) — `decryptField(value, key, { strict: true })` (and `decryptFields(..., { strict: true })`) throws `FieldDecryptError` instead: `not_encrypted` for an unprefixed value, `unreadable` for a tampered value, a wrong key or a v2 value. `decryptFields` also throws `not_encrypted` for a listed field that is present but not a string. `""` still returns `""`, the value v1 writes for a cleared field. Turn it on once the store holds no plaintext.
 - **Empty string in** — `encryptField` returns `""` (no IV is consumed, no ciphertext produced). The empty case is not encrypted; treat it as a sentinel for "field cleared".
 
 ### Key rotation
 
 1. **Generate the new key.** `openssl rand -base64 32`. Keep both old and new in your secret store.
-2. **Ship a dual-read codepath.** Try the new key first in decrypt, fall back to the old one; always encrypt with the new key. Use a new prefix (`enc:v2:`) on the new path so values are self-identifying.
+2. **Ship a dual-read codepath.** For `enc:v2:` this is a `FieldKeyring` (above): the value names its key, and `rotateFieldV2` does steps 3-4. For `enc:v1:`, try the new key first in decrypt, fall back to the old one; always encrypt with the new key.
 3. **Backfill.** Read every encrypted record, decrypt with whichever key works, re-encrypt with the new key — in a one-shot job, never inline in a request handler.
 4. **Verify** that no values under the old key remain.
 5. **Drop the old key** and its decrypt branch, then retire the old secret.
