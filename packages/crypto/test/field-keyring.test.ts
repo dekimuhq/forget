@@ -161,6 +161,36 @@ describe("enc:v2 with a keyring", () => {
   });
 });
 
+describe("enc:v2 known answer from 1.16.0", () => {
+  // Written by the published @dekimuhq/crypto 1.16.0 `encryptFieldV2` (kid-less format)
+  // under the key 0x01..0x20 and this context. Pins that the keyring code still opens it.
+  const KAT_KEY = Buffer.from(Array.from({ length: 32 }, (_, i) => i + 1)).toString("base64");
+  const KAT_CTX: FieldContext = { store: "kat:profile", record: "user-kat", field: "taxId" };
+  const KAT_VALUE = "enc:v2:CPMu2Z1jhJPugoLtcqkQHptYthERgltqu7mRn24h0KSRMFaebeZzcQ==";
+
+  it("opens under the single key and under a ring that holds it as a previous key", () => {
+    expect(KAT_KEY).toBe("AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA=");
+    expect(decryptFieldV2(KAT_VALUE, loadKey(KAT_KEY), KAT_CTX)).toBe("ES-B12345678");
+    const ring = loadKeyring(raw(), KAT_KEY);
+    expect(decryptFieldV2(KAT_VALUE, ring, KAT_CTX)).toBe("ES-B12345678");
+    expect(codeOf(() => decryptFieldV2(KAT_VALUE, ring, { ...KAT_CTX, record: "other" }))).toBe("unreadable");
+  });
+});
+
+describe("enc:v2 requireKid", () => {
+  it("refuses kid-less values when asked, so a store can prove rotation is complete", () => {
+    const keyRaw = raw();
+    const ring = loadKeyring(keyRaw);
+    const legacy = encryptFieldV2("secret", loadKey(keyRaw), ctx);
+    const keyed = encryptFieldV2("secret", ring, ctx);
+    expect(decryptFieldV2(legacy, ring, ctx)).toBe("secret");
+    expect(codeOf(() => decryptFieldV2(legacy, ring, ctx, { requireKid: true }))).toBe("kid_required");
+    expect(codeOf(() => decryptFieldV2(legacy, loadKey(keyRaw), ctx, { requireKid: true }))).toBe("kid_required");
+    expect(decryptFieldV2(keyed, ring, ctx, { requireKid: true })).toBe("secret");
+    expect(rotateFieldV2(keyed, ring, ctx, { requireKid: true })).toBe(keyed);
+  });
+});
+
 describe("enc:v1 strict mode", () => {
   const key = loadKey(raw());
 
@@ -191,5 +221,14 @@ describe("enc:v1 strict mode", () => {
     expect(codeOf(() => decryptFields({ taxId: "plain" }, ["taxId"], key, { strict: true }))).toBe("not_encrypted");
     expect(decryptFields({ taxId: "" }, ["taxId"], key, { strict: true }).taxId).toBe("");
     expect(decryptFields({ taxId: "plain" }, ["taxId"], key).taxId).toBe("plain");
+  });
+
+  it("throws for a listed field that is present but not a string", () => {
+    for (const value of [42, {}, null, true, []]) {
+      expect(codeOf(() => decryptFields({ taxId: value }, ["taxId"], key, { strict: true }))).toBe("not_encrypted");
+      expect(decryptFields({ taxId: value }, ["taxId"], key).taxId).toBe(value);
+    }
+    // Absent stays absent.
+    expect(decryptFields({ note: "x" } as Record<string, unknown>, ["taxId"], key, { strict: true })).toEqual({ note: "x" });
   });
 });

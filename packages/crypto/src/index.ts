@@ -116,7 +116,7 @@ export interface FieldContext {
 }
 
 export class FieldDecryptError extends Error {
-  constructor(readonly code: "not_encrypted" | "v1_refused" | "unreadable" | "unknown_key") {
+  constructor(readonly code: "not_encrypted" | "v1_refused" | "unreadable" | "unknown_key" | "kid_required") {
     super(`field decryption failed: ${code}`);
     this.name = "FieldDecryptError";
   }
@@ -143,6 +143,7 @@ export interface FieldKeyring {
 }
 
 const KID_PATTERN = /^[A-Za-z0-9_-]{11}$/;
+const kidCache = new WeakMap<EncryptionKey, string>();
 
 /**
  * The id a keyring writes into each value: 8 bytes of HMAC-SHA-256 under the
@@ -150,7 +151,12 @@ const KID_PATTERN = /^[A-Za-z0-9_-]{11}$/;
  * configuration, and it says nothing about the key.
  */
 export function fieldKeyId(key: EncryptionKey): string {
-  return createHmac("sha256", key.bytes).update("dekimu enc:v2 key id").digest().subarray(0, 8).toString("base64url");
+  let kid = kidCache.get(key);
+  if (kid === undefined) {
+    kid = createHmac("sha256", key.bytes).update("dekimu enc:v2 key id").digest().subarray(0, 8).toString("base64url");
+    kidCache.set(key, kid);
+  }
+  return kid;
 }
 
 /**
@@ -203,6 +209,11 @@ export interface DecryptFieldV2Options {
   acceptV1?: boolean;
   /** The key `enc:v1:` values are under, when it is not the v2 key (default: each v2 key). */
   v1Key?: EncryptionKey;
+  /**
+   * Refuse kid-less `enc:v2:` values (`kid_required`). Set it once a rotation
+   * has re-written every value, so a kid-less value put back is an error.
+   */
+  requireKid?: boolean;
 }
 
 /**
@@ -227,7 +238,10 @@ export function decryptFieldV2(
   }
   const body = value.slice(PREFIX_V2.length);
   const sep = body.indexOf(":");
-  if (sep === -1) return openUnder(keysOf(key), body, fieldAad(context));
+  if (sep === -1) {
+    if (options.requireKid) throw new FieldDecryptError("kid_required");
+    return openUnder(keysOf(key), body, fieldAad(context));
+  }
   const kid = body.slice(0, sep);
   if (!KID_PATTERN.test(kid)) throw new FieldDecryptError("unreadable");
   const named = keysOf(key).find((k) => fieldKeyId(k) === kid);
@@ -291,8 +305,9 @@ export function encryptFields<T extends Record<string, unknown>>(
 }
 
 /**
- * With `strict`, a listed field holding a non-empty unencrypted string throws
- * `not_encrypted` instead of being left as it is, and a failure throws.
+ * With `strict`, a listed field that is present but not a string, or a
+ * non-empty unencrypted string, throws `not_encrypted` instead of being left
+ * as it is, and a failure throws. An absent (undefined) field stays absent.
  */
 export function decryptFields<T extends Record<string, unknown>>(
   obj: T,
@@ -303,6 +318,9 @@ export function decryptFields<T extends Record<string, unknown>>(
   const out = { ...obj };
   for (const field of fieldList) {
     const current = out[field];
+    if (options.strict && current !== undefined && typeof current !== "string") {
+      throw new FieldDecryptError("not_encrypted");
+    }
     if (typeof current === "string" && (isEncrypted(current) || (options.strict && current !== ""))) {
       (out as Record<string, unknown>)[field as string] = decryptField(
         current,

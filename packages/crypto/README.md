@@ -70,7 +70,9 @@ const next = rotateFieldV2(ct, ring, context);             // === ct when alread
 
 - The key id is `fieldKeyId(key)`, 11 characters derived from the key, and it is authenticated with the value.
 - A value written before key ids (`enc:v2:<base64>`) is tried under every key of the ring, current first. `rotateFieldV2` re-writes it with an id.
-- `rotateFieldV2` also migrates v1: pass `{ acceptV1: true, v1Key }`, where `v1Key` is the key the `enc:v1:` values are under.
+- `rotateFieldV2` also migrates v1: pass `{ acceptV1: true, v1Key }`, where `v1Key` is the key the `enc:v1:` values are under. A v1 value carries no location, so one that was moved to another field before the backfill is re-sealed there and the move becomes permanent. If that matters, back-fill from a trusted snapshot rather than from the live store.
+- `{ requireKid: true }` refuses kid-less values (`kid_required`). Turn it on once a rotation has re-written every value, so a kid-less value put back in the store is an error.
+- Every value uses a random 96-bit nonce, so keep each key under about 2^32 encryptions (the AES-GCM limit for random nonces). Rotating to a new key resets the count.
 - A single `EncryptionKey` still writes the kid-less format, and reads a keyed value only when the id is its own. Readers before this version cannot open keyed values, so upgrade every reader before the first keyring write.
 
 Rotation: generate the new key; deploy it as current with the old one in `previous`; run `rotateFieldV2` over every value and write back the ones that changed; run it again and check that nothing changes; then drop the old key.
@@ -100,7 +102,7 @@ export const decrypt = (s: string) => decryptField(s, getKey());
 - **Tampered ciphertext** — `decryptField` returns `""` rather than throwing. GCM tag mismatch is the signal; treat empty-decrypt as "the value is unrecoverable".
 - **Wrong key** — same as tampered: returns `""`.
 - **Missing prefix** — `decryptField` passes the input through unchanged. This makes the helpers safe to apply to mixed plain/encrypted reads during a backfill window.
-- **Strict mode** — `decryptField(value, key, { strict: true })` (and `decryptFields(..., { strict: true })`) throws `FieldDecryptError` instead: `not_encrypted` for an unprefixed value, `unreadable` for a tampered value, a wrong key or a v2 value. `""` still returns `""`, the value v1 writes for a cleared field. Turn it on once the store holds no plaintext.
+- **Strict mode** (off by default; off means the fail-open behaviour above: `""` on failure, plaintext passed through) — `decryptField(value, key, { strict: true })` (and `decryptFields(..., { strict: true })`) throws `FieldDecryptError` instead: `not_encrypted` for an unprefixed value, `unreadable` for a tampered value, a wrong key or a v2 value. `decryptFields` also throws `not_encrypted` for a listed field that is present but not a string. `""` still returns `""`, the value v1 writes for a cleared field. Turn it on once the store holds no plaintext.
 - **Empty string in** — `encryptField` returns `""` (no IV is consumed, no ciphertext produced). The empty case is not encrypted; treat it as a sentinel for "field cleared".
 
 ### Key rotation
