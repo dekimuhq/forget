@@ -37,9 +37,9 @@ if (token && token !== PLACEHOLDER) {
 }
 console.error(`::error::${missing.length} package(s) not on npmjs yet: ${missing.join(', ')}`);
 console.error(`A first publish cannot use trusted publishing. Nothing was published. To release:
-  1. npmjs.com → Access Tokens → Granular, Read and write (publish and stage), scope @dekimuhq, bypass 2FA, 7 days
+  1. npmjs.com → Access Tokens → Granular, Read and write (stage only), scope @dekimuhq, 1 day
   2. gh secret set NPM_BOOTSTRAP_TOKEN --env release -R dekimuhq/forget
-  3. re-run this workflow
+  3. re-run this workflow, and approve the staged versions with 2FA while it waits (15 min)
   4. npm trust github <each new package> --repository dekimuhq/forget --file release.yml --environment release --allow-publish --yes --registry=https://registry.npmjs.org
   5. gh secret delete NPM_BOOTSTRAP_TOKEN --env release -R dekimuhq/forget, and delete the token on npmjs.com`);
 process.exit(1);

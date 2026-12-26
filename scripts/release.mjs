@@ -23,13 +23,19 @@
 // miss it and npm then refuses the re-publish ("cannot publish over"). Wait a
 // few minutes and re-run.
 //
+// With a token in NODE_AUTH_TOKEN (release.yml fills it from
+// NPM_BOOTSTRAP_TOKEN, a stage-only token) the npmjs leg STAGES instead of
+// publishing: nothing is installable until a maintainer approves it with 2FA.
+// changesets can only `npm publish`, which such a token is refused, so that leg
+// calls `npm stage publish` itself. No token → changesets + trusted publishing.
+//
 //   RELEASE_REGISTRIES=npmjs,github (default) | npmjs | github
 //   Extra args go to `changeset publish` on the npmjs leg (e.g. --no-git-tag).
 //   The github leg never creates git tags — the npmjs leg owns them.
 import { execFileSync } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { REGISTRIES } from './registry-parity.mjs';
+import { REGISTRIES, publishablePackages, npmView } from './registry-parity.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 // Run changesets with node directly, never through `npx`: npm exec drops the
@@ -43,13 +49,29 @@ for (const leg of legs) if (!REGISTRIES[leg]) throw new Error(`unknown registry 
 if (process.env.RELEASE_SKIP_BUILD !== '1')
   execFileSync(process.execPath, [path.join(root, 'scripts/build-all.mjs')], { cwd: root, stdio: 'inherit' });
 
+// setup-node exports this placeholder when no token is supplied.
+const token = process.env.NODE_AUTH_TOKEN;
+const staging = Boolean(token) && token !== 'XXXXX-XXXXX-XXXXX-XXXXX';
+
+async function stageMissing(env) {
+  for (const { name, version, dir } of publishablePackages()) {
+    const r = await npmView(name, ['versions'], REGISTRIES.npmjs);
+    if (r.error) throw new Error(`npmjs unreadable — ${name}: ${r.error}`);
+    if (!r.missing && [].concat(r.data.versions ?? r.data).includes(version)) continue;
+    console.log(`staging ${name}@${version}`);
+    execFileSync('npm', ['stage', 'publish', `./${dir}`, '--access', 'public'], { cwd: root, stdio: 'inherit', env });
+  }
+  console.log('\nApprove any staged version now (npmjs.com → Staged Packages, or `npm stage approve <id>`).');
+}
+
 for (const leg of legs) {
   const args = [CHANGESET_BIN, 'publish', ...(leg === 'npmjs' ? process.argv.slice(2) : ['--no-git-tag'])];
   console.log(`\n== publish → ${leg} (${REGISTRIES[leg]})`);
   const env = { ...process.env, npm_config_ignore_scripts: 'true', 'npm_config_@dekimuhq:registry': REGISTRIES[leg] };
   // Provenance needs a CI id-token, and GitHub Packages does not accept it.
   if (leg === 'npmjs' && process.env.GITHUB_ACTIONS === 'true') env.npm_config_provenance = 'true';
-  execFileSync(process.execPath, args, { cwd: root, stdio: 'inherit', env });
+  if (leg === 'npmjs' && staging) await stageMissing(env);
+  else execFileSync(process.execPath, args, { cwd: root, stdio: 'inherit', env });
 }
 
 if (legs.length === Object.keys(REGISTRIES).length) {
