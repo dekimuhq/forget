@@ -29,6 +29,11 @@
 // changesets can only `npm publish`, which such a token is refused, so that leg
 // calls `npm stage publish` itself, and the GitHub leg waits for the approval. No token → changesets + trusted publishing.
 //
+// When both legs run, a version goes to GitHub Packages only if this checkout
+// packs to the same tarball npmjs serves: a later commit without a version bump
+// would otherwise mirror bytes nobody approved. After rejecting a stage, bump or
+// revert the version before the next release.
+//
 //   RELEASE_REGISTRIES=npmjs,github (default) | npmjs | github
 //   Extra args go to `changeset publish` on the npmjs leg (e.g. --no-git-tag).
 //   The github leg never creates git tags — the npmjs leg owns them.
@@ -91,18 +96,30 @@ async function stageAndWait(env) {
     try {
       execFileSync('npm', ['stage', 'publish', `./${dir}`, '--access', 'public'], { cwd: root, stdio: 'inherit', env });
     } catch {
-      // Typically staged by an earlier run; the wait below decides.
+      // Staged by an earlier run, or refused (token); the wait below decides.
       failed.push(`${name}@${version}`);
     }
   }
-  if (failed.length) console.log(`::warning::not staged by this run (already staged?): ${failed.join(', ')}`);
+  if (failed.length) console.log(`::warning::not staged by this run: ${failed.join(', ')}. Read npm's error above; unless it says the version is already staged, there is nothing to approve.`);
   console.log(`\nApprove now, in this order (npmjs.com → Staged Packages, or \`npm stage approve <id>\`):`);
   for (const { name, version } of pending) console.log(`  ${name}@${version}`);
 
   const deadline = Date.now() + Number(process.env.RELEASE_APPROVAL_WAIT ?? 900) * 1000;
+  let unreadable = false;
   for (let left = pending; ; ) {
     const still = [];
-    for (const p of left) if (!(await isLive(p.name, p.version))) still.push(p);
+    // A failed read must not end the wait: approvals made later would not be mirrored.
+    // Past the deadline, stop reading an npmjs that is failing: each failed read
+    // takes about a minute and the job would time out without the message below.
+    for (const p of left) {
+      const skip = unreadable && Date.now() >= deadline;
+      const live = !skip && (await isLive(p.name, p.version).catch((e) => {
+        unreadable = true;
+        console.log(`::warning::${e.message}`);
+        return false;
+      }));
+      if (!live) still.push(p);
+    }
     if (!still.length) return;
     if (Date.now() >= deadline)
       throw new Error(
@@ -114,7 +131,40 @@ async function stageAndWait(env) {
   }
 }
 
+// Every version the GitHub leg is about to publish must be, byte for byte, the
+// one npmjs serves.
+async function assertSameBytes() {
+  const deadline = Date.now() + Number(process.env.RELEASE_APPROVAL_WAIT ?? 900) * 1000;
+  const differ = [];
+  for (const { name, version, dir } of publishablePackages()) {
+    const mirror = await npmView(name, ['versions'], REGISTRIES.github);
+    if (mirror.error) throw new Error(`GitHub Packages unreadable — ${name}: ${mirror.error}`);
+    if (!mirror.missing && [].concat(mirror.data.versions ?? mirror.data).includes(version)) continue;
+
+    const packed = JSON.parse(
+      execFileSync('npm', ['pack', `./${dir}`, '--dry-run', '--json', '--ignore-scripts'], { cwd: root, encoding: 'utf8' }),
+    );
+    const local = Object.values(packed)[0]?.integrity;
+    // A direct publish can take a few minutes to show on npmjs.
+    let dist;
+    for (;;) {
+      dist = await npmView(`${name}@${version}`, ['dist.integrity'], REGISTRIES.npmjs);
+      if (typeof dist.data === 'string' || Date.now() >= deadline) break;
+      await new Promise((r) => setTimeout(r, 30_000));
+    }
+    const served = typeof dist.data === 'string' ? dist.data : 'not readable';
+    if (!local || local !== served) differ.push(`${name}@${version} (local ${local}, npmjs ${served})`);
+    if (dist.error && Date.now() >= deadline) break;
+  }
+  if (differ.length)
+    throw new Error(
+      `not what npmjs serves, GitHub Packages was not touched: ${differ.join('; ')}. ` +
+        'Re-run the release run that built the npmjs version, or bump the version.',
+    );
+}
+
 for (const leg of legs) {
+  if (leg === 'github' && legs.includes('npmjs')) await assertSameBytes();
   const args = [CHANGESET_BIN, 'publish', ...(leg === 'npmjs' ? process.argv.slice(2) : ['--no-git-tag'])];
   console.log(`\n== publish → ${leg} (${REGISTRIES[leg]})`);
   const env = { ...process.env, npm_config_ignore_scripts: 'true', 'npm_config_@dekimuhq:registry': REGISTRIES[leg] };
@@ -130,5 +180,5 @@ if (legs.length === Object.keys(REGISTRIES).length) {
     stdio: 'inherit',
   });
 } else {
-  console.log(`\nregistry parity NOT checked: only ${legs.join(',')} ran — run the other leg, then scripts/registry-parity.mjs`);
+  console.log(`\nregistry parity NOT checked: only ${legs.join(',')} ran — re-run with both legs (the default): it skips what is already published and checks the bytes first`);
 }
