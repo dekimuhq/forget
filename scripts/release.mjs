@@ -23,13 +23,20 @@
 // miss it and npm then refuses the re-publish ("cannot publish over"). Wait a
 // few minutes and re-run.
 //
+// With a token in NODE_AUTH_TOKEN (release.yml fills it from
+// NPM_BOOTSTRAP_TOKEN, a stage-only token) the npmjs leg STAGES instead of
+// publishing: nothing is installable until a maintainer approves it with 2FA.
+// changesets can only `npm publish`, which such a token is refused, so that leg
+// calls `npm stage publish` itself, and the GitHub leg waits for the approval. No token → changesets + trusted publishing.
+//
 //   RELEASE_REGISTRIES=npmjs,github (default) | npmjs | github
 //   Extra args go to `changeset publish` on the npmjs leg (e.g. --no-git-tag).
 //   The github leg never creates git tags — the npmjs leg owns them.
 import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { REGISTRIES } from './registry-parity.mjs';
+import { REGISTRIES, publishablePackages, npmView } from './registry-parity.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 // Run changesets with node directly, never through `npx`: npm exec drops the
@@ -43,13 +50,78 @@ for (const leg of legs) if (!REGISTRIES[leg]) throw new Error(`unknown registry 
 if (process.env.RELEASE_SKIP_BUILD !== '1')
   execFileSync(process.execPath, [path.join(root, 'scripts/build-all.mjs')], { cwd: root, stdio: 'inherit' });
 
+// setup-node exports this placeholder when no token is supplied.
+const token = process.env.NODE_AUTH_TOKEN;
+const staging = Boolean(token) && token !== 'XXXXX-XXXXX-XXXXX-XXXXX';
+
+// Versions npmjs actually serves. A staged new package shows only a placeholder,
+// and a staged version of an existing package does not show at all.
+async function isLive(name, version) {
+  const r = await npmView(name, ['versions'], REGISTRIES.npmjs);
+  if (r.error) throw new Error(`npmjs unreadable — ${name}: ${r.error}`);
+  return !r.missing && [].concat(r.data.versions ?? r.data).includes(version);
+}
+
+// Dependencies first, so approving in the printed order never leaves an
+// installable package pointing at a version that is still staged.
+function dependencyOrder(pkgs) {
+  const byName = new Map(pkgs.map((p) => [p.name, p]));
+  const seen = new Set();
+  const out = [];
+  const visit = (p) => {
+    if (seen.has(p.name)) return;
+    seen.add(p.name);
+    const pj = JSON.parse(fs.readFileSync(path.resolve(root, p.dir, 'package.json'), 'utf8'));
+    for (const dep of Object.keys({ ...pj.dependencies, ...pj.peerDependencies })) if (byName.has(dep)) visit(byName.get(dep));
+    out.push(p);
+  };
+  pkgs.forEach(visit);
+  return out;
+}
+
+// Stage what npmjs does not serve yet, then wait for the approval. The GitHub
+// Packages leg must not run first: it would ship bytes nobody has approved.
+async function stageAndWait(env) {
+  const pending = [];
+  for (const p of dependencyOrder(publishablePackages())) if (!(await isLive(p.name, p.version))) pending.push(p);
+  if (!pending.length) return;
+  const failed = [];
+  for (const { name, version, dir } of pending) {
+    console.log(`staging ${name}@${version}`);
+    try {
+      execFileSync('npm', ['stage', 'publish', `./${dir}`, '--access', 'public'], { cwd: root, stdio: 'inherit', env });
+    } catch {
+      // Typically staged by an earlier run; the wait below decides.
+      failed.push(`${name}@${version}`);
+    }
+  }
+  if (failed.length) console.log(`::warning::not staged by this run (already staged?): ${failed.join(', ')}`);
+  console.log(`\nApprove now, in this order (npmjs.com → Staged Packages, or \`npm stage approve <id>\`):`);
+  for (const { name, version } of pending) console.log(`  ${name}@${version}`);
+
+  const deadline = Date.now() + Number(process.env.RELEASE_APPROVAL_WAIT ?? 900) * 1000;
+  for (let left = pending; ; ) {
+    const still = [];
+    for (const p of left) if (!(await isLive(p.name, p.version))) still.push(p);
+    if (!still.length) return;
+    if (Date.now() >= deadline)
+      throw new Error(
+        `not approved in time: ${still.map((p) => `${p.name}@${p.version}`).join(', ')}. ` +
+          'GitHub Packages was not touched. Approve them, then re-run.',
+      );
+    left = still;
+    await new Promise((r) => setTimeout(r, 30_000));
+  }
+}
+
 for (const leg of legs) {
   const args = [CHANGESET_BIN, 'publish', ...(leg === 'npmjs' ? process.argv.slice(2) : ['--no-git-tag'])];
   console.log(`\n== publish → ${leg} (${REGISTRIES[leg]})`);
   const env = { ...process.env, npm_config_ignore_scripts: 'true', 'npm_config_@dekimuhq:registry': REGISTRIES[leg] };
   // Provenance needs a CI id-token, and GitHub Packages does not accept it.
   if (leg === 'npmjs' && process.env.GITHUB_ACTIONS === 'true') env.npm_config_provenance = 'true';
-  execFileSync(process.execPath, args, { cwd: root, stdio: 'inherit', env });
+  if (leg === 'npmjs' && staging) await stageAndWait(env);
+  else execFileSync(process.execPath, args, { cwd: root, stdio: 'inherit', env });
 }
 
 if (legs.length === Object.keys(REGISTRIES).length) {

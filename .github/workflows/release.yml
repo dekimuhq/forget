@@ -18,7 +18,8 @@ name: release · publish to npmjs + GitHub Packages
 #   repo, `release.yml` and the `release` environment; provenance is attached.
 #   A package's FIRST npmjs publish cannot use OIDC (trusted publishing needs
 #   the package to exist), so it needs NPM_BOOTSTRAP_TOKEN (granular,
-#   short-lived); delete that secret once trusted publishing is configured.
+#   stage-only, short-lived): versions are staged and a maintainer approves
+#   each with 2FA. Delete the secret once trusted publishing is configured.
 # - GitHub Packages: GH_PACKAGES_TOKEN, a classic PAT with write:packages. The
 #   default GITHUB_TOKEN is refused (403 write_package) on the org's private
 #   packages, which are not linked to this repo.
