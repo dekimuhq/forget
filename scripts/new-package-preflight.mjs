@@ -14,9 +14,11 @@ import { publishablePackages, npmView, REGISTRIES } from './registry-parity.mjs'
 const missing = [];
 const unreadable = [];
 for (const { name } of publishablePackages()) {
-  const r = await npmView(name, ['name'], REGISTRIES.npmjs);
+  const r = await npmView(name, ['versions'], REGISTRIES.npmjs);
   if (r.missing) missing.push(name);
   else if (r.error) unreadable.push(`${name}: ${r.error}`);
+  // A staged but unapproved new package carries only npm's placeholder version.
+  else if (![].concat(r.data.versions ?? r.data).some((v) => typeof v === 'string' && v !== '0.0.0-stage')) missing.push(name);
 }
 
 if (unreadable.length) {
@@ -40,6 +42,6 @@ console.error(`A first publish cannot use trusted publishing. Nothing was publis
   1. npmjs.com → Access Tokens → Granular, Read and write (stage only), scope @dekimuhq, 1 day
   2. gh secret set NPM_BOOTSTRAP_TOKEN --env release -R dekimuhq/forget
   3. re-run this workflow, and approve the staged versions with 2FA while it waits (15 min)
-  4. npm trust github <each new package> --repository dekimuhq/forget --file release.yml --environment release --allow-publish --yes --registry=https://registry.npmjs.org
+  4. npm trust github <each new package> --repository dekimuhq/forget --file release.yml --environment release --allow-publish --allow-stage-publish --yes --registry=https://registry.npmjs.org
   5. gh secret delete NPM_BOOTSTRAP_TOKEN --env release -R dekimuhq/forget, and delete the token on npmjs.com`);
 process.exit(1);
